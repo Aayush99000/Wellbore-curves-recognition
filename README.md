@@ -1,0 +1,35 @@
+# ROGII Wellbore Curves Recognition
+
+My solution for the Kaggle competition **ROGII Wellbore curves recognition**: given a scanned well log, trace each curve as a polyline.
+
+## Task in short
+
+- **Input:** one very tall RGBA TIFF per well (~1,100–1,700 px wide, up to 100k+ px tall) with several tracks of solid, dashed and dotted curves over a printed grid.
+- **Output:** a JSON list of curves per well, each a list of `[x, y]` points (`null` = gap).
+- **Metric (Curve-PQ):** curves are resampled every 1 px and clipped to a hidden evaluation zone, then matched one-to-one (Hungarian, F ≥ 0.5, 4 px tolerance) inside 1,600-row windows.
+  `S = ΣF / (pairs + 0.5·missed + 0.5·spurious)`, averaged over windows, then over wells.
+
+## Layout
+
+```
+data/        competition files (git-ignored, see data/README.md)
+notebooks/   EDA and experiments
+src/         reusable code (data loading, model, curve linking, submission)
+scripts/     command-line entry points (train, predict, score)
+outputs/     predictions, checkpoints, submissions (git-ignored)
+```
+
+## Data
+
+The data is not in this repo. It is available as public Kaggle Datasets (non-commercial use only):
+
+- [rogii-wellbore-train](https://www.kaggle.com/datasets/asimandia/rogii-wellbore-train)
+- [rogii-wellbore-test](https://www.kaggle.com/datasets/asimandia/rogii-wellbore-test) (test images, `metric.py`, `sample_submission.csv`)
+
+## Validation
+
+Batch 12 (`train_curves_b12.csv`) has the same columns as the hidden solution (`id, curves, zone`) and is used as the local validation set, scored with the official `metric.py`.
+
+## References
+
+- Baseline notebook: [rogii-baseline-unet-2gpu-local](https://www.kaggle.com/code/asimandia/rogii-baseline-unet-2gpu-local) (U-Net, then skeleton and curve linking; ~0.44 local)

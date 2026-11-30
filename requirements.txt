@@ -1,0 +1,12 @@
+numpy
+pandas
+scipy
+pillow
+tifffile
+opencv-python
+scikit-image
+matplotlib
+torch
+segmentation-models-pytorch
+tqdm
+kaggle

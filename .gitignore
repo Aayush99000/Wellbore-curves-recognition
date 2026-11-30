@@ -1,0 +1,33 @@
+# Competition data (large, non-commercial license: never commit)
+data/*
+!data/README.md
+*.tif
+*.tiff
+*.zip
+
+# Outputs
+outputs/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+submission*.csv
+
+# Credentials
+kaggle.json
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.ipynb_checkpoints/
+.pytest_cache/
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
