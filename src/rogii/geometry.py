@@ -1,0 +1,68 @@
+"""Polyline helpers: resampling, zone clipping, window bookkeeping (mirrors what the metric does)."""
+import numpy as np
+
+from .data import WINDOW
+
+
+def resample_piece(p, step=1.0):
+    """Points every `step` px along a polyline piece (k, 2) -> (m, 2). Keeps both ends."""
+    p = np.asarray(p, float)
+    if len(p) < 2:
+        return p.copy()
+    seg = np.hypot(*np.diff(p, axis=0).T)
+    s = np.r_[0.0, np.cumsum(seg)]
+    if s[-1] == 0:
+        return p[:1].copy()
+    t = np.r_[np.arange(0.0, s[-1], step), s[-1]]
+    return np.column_stack([np.interp(t, s, p[:, 0]), np.interp(t, s, p[:, 1])])
+
+
+def resample_curve(pieces, step=1.0):
+    """Resample every piece of a curve; returns a list of arrays (gaps stay gaps)."""
+    return [resample_piece(p, step) for p in pieces]
+
+
+def piece_length(p):
+    p = np.asarray(p, float)
+    return float(np.hypot(*np.diff(p, axis=0).T).sum()) if len(p) > 1 else 0.0
+
+
+def in_zone(pts, zone):
+    """Boolean mask: which points (m, 2) fall in any zone rectangle (n, 4)."""
+    pts = np.asarray(pts, float)
+    if len(pts) == 0 or len(zone) == 0:
+        return np.zeros(len(pts), bool)
+    x, y = pts[:, :1], pts[:, 1:2]
+    z = np.asarray(zone)
+    return ((x >= z[:, 0]) & (x <= z[:, 2]) & (y >= z[:, 1]) & (y <= z[:, 3])).any(1)
+
+
+def zone_rect_of(pts, zone):
+    """Index of the zone rectangle that holds most of the points (-1 if none)."""
+    if len(pts) == 0 or len(zone) == 0:
+        return -1
+    x, y = pts[:, :1], pts[:, 1:2]
+    z = np.asarray(zone)
+    hit = (x >= z[:, 0]) & (x <= z[:, 2]) & (y >= z[:, 1]) & (y <= z[:, 3])
+    counts = hit.sum(0)
+    return int(counts.argmax()) if counts.max() > 0 else -1
+
+
+def window_of(y):
+    return np.floor(np.asarray(y) / WINDOW).astype(int)
+
+
+def curves_per_window(curves, zone, min_len=50):
+    """{window index: number of curves with >= min_len resampled in-zone points in that window}.
+    `curves` are lists of pieces. Approximates which windows the metric scores."""
+    counts = {}
+    for pieces in curves:
+        pts = np.concatenate(resample_curve(pieces)) if pieces else np.zeros((0, 2))
+        pts = pts[in_zone(pts, zone)]
+        if len(pts) == 0:
+            continue
+        w, n = np.unique(window_of(pts[:, 1]), return_counts=True)
+        for wi, ni in zip(w.tolist(), n.tolist()):
+            if ni >= min_len:
+                counts[wi] = counts.get(wi, 0) + 1
+    return counts

@@ -19,6 +19,14 @@ scripts/     command-line entry points (train, predict, score)
 outputs/     predictions, checkpoints, submissions (git-ignored)
 ```
 
+## Notebooks
+
+| Notebook | What it does | Where to run |
+|---|---|---|
+| [01_eda.ipynb](notebooks/01_eda.ipynb) | File sizes, per-well annotation stats by batch, train vs test sizes, well/window visualisations, curve colour and dash style, metric sanity checks on batch 12 | Kaggle (CPU, Internet on) with both datasets attached |
+
+Notebooks import from `src/rogii/`. On Kaggle they `git clone` this repo; elsewhere set `ROGII_INPUT` to the data folder and run from `notebooks/`.
+
 ## Data
 
 The data is not in this repo. It is available as public Kaggle Datasets (non-commercial use only):
