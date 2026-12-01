@@ -48,6 +48,44 @@ def zone_rect_of(pts, zone):
     return int(counts.argmax()) if counts.max() > 0 else -1
 
 
+MAX_CURVE_LEN = 2_000_000  # submission limit per curve (px)
+
+
+def split_long_curves(curves, max_len=MAX_CURVE_LEN * 0.95):
+    """Split any curve longer than `max_len` px into several curves (the metric rejects the whole
+    submission otherwise). Length counts the jumps across `null` gaps too, to be safe."""
+    out = []
+    for pieces in curves:
+        cur, used, prev = [], 0.0, None
+        for p in pieces:
+            p = np.asarray(p, float)
+            if prev is not None and cur:
+                used += float(np.hypot(*(p[0] - prev)))       # jump across the null gap
+            s = np.r_[0.0, np.cumsum(np.hypot(*np.diff(p, axis=0).T))]
+            i = 0
+            while True:
+                j = int(np.searchsorted(s, s[i] + (max_len - used), side="right")) - 1
+                if j >= len(p) - 1:                             # rest of the piece fits
+                    if not (i > 0 and i == len(p) - 1):          # skip the lone end point of a split
+                        cur.append(p[i:])
+                        used += s[-1] - s[i]
+                    break
+                if j <= i:                                      # no room left in this curve
+                    if cur:
+                        out.append(cur)
+                        cur, used = [], 0.0
+                        continue
+                    j = i + 1                                   # a single segment longer than max_len
+                cur.append(p[i:j + 1])
+                out.append(cur)
+                cur, used = [], 0.0
+                i = j
+            prev = p[-1]
+        if cur:
+            out.append(cur)
+    return out
+
+
 def window_of(y):
     return np.floor(np.asarray(y) / WINDOW).astype(int)
 
