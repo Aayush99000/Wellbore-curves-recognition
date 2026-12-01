@@ -26,7 +26,6 @@ outputs/     predictions, checkpoints, submissions (git-ignored)
 | [01_eda.ipynb](notebooks/01_eda.ipynb) | File sizes, per-well annotation stats by batch, train vs test sizes, well/window visualisations, curve colour and dash style | Kaggle (CPU, Internet on) with both datasets attached |
 | [02_metric_checks.ipynb](notebooks/02_metric_checks.ipynb) | Damages the batch-12 ground truth on purpose (cuts, gaps, shifts, merges, drops) and scores it, to learn what the metric punishes | Kaggle (CPU, Internet on), ~15 min |
 | [03_linking_ceiling.ipynb](notebooks/03_linking_ceiling.ipynb) | Feeds the true batch-12 masks to the baseline's skeleton + linking step (the score with perfect pixels), probes the submission limits, checks `rogii.evaluate` against the official metric and breaks the errors down per window | Kaggle (CPU, Internet on), ~1 h |
-
 | [04_track_true_masks.ipynb](notebooks/04_track_true_masks.ipynb) | The row-run tracker (`rogii.track`) on the true batch-12 masks, with ablations and an oracle cut at zone rectangles, plus the error breakdown | Kaggle (CPU, Internet on), ~40 min |
 
 `src/rogii/`: `data` (paths, loading), `geometry` (resampling, zones, long-curve splitting), `link` (baseline mask -> curves), `track` (row-run tracker: mask -> curves), `evaluate` (Curve-PQ re-implementation with per-window error breakdown), `submit` (limit-safe submission writer), `analysis`, `viz`.
