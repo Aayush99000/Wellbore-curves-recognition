@@ -249,7 +249,7 @@ def track_runs(y, x0, x1, image=None, return_info=False, **kw):
             if c < 0 or k < 0 or k >= len(curves[c]):
                 continue
             arm = curves[c][k:]
-            if has_bot_event[arm[-1]] or ended[c]:
+            if has_bot_event[arm[-1]] or ended[c] or set(arm) & set(curves[d]):
                 continue
             arm_rows = int(sum(S.len[t] for t in arm))
             d_rows = int(sum(S.len[t] for t in curves[d]))
@@ -291,7 +291,8 @@ def track_runs(y, x0, x1, image=None, return_info=False, **kw):
             if own_len[c] >= max(own_len[d] for d in seg_curves[segs[-1]]):
                 continue
             for t in segs[i:]:
-                seg_curves[t].remove(c)
+                if c in seg_curves[t]:
+                    seg_curves[t].remove(c)
             curves[c] = segs[:i]
             ended[c] = True
 
