@@ -11,7 +11,7 @@ into millions of tiny chains that the metric then drops (pieces < 50 px).
    the outgoing segments (Hungarian) by extrapolated position and colour. Extra incoming curves *share*
    an outgoing segment (two curves on top of each other); extra outgoing segments start new curves;
 5. gaps:     curve ends are joined to curve starts further down (small dx, similar colour), with null;
-6. points:   per run its centre, or both ends if it is wide; simplified with Douglas-Peucker (1 px).
+6. points:   per run its centre, or both ends if it is wide; vertices on straight runs dropped.
 """
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -20,14 +20,19 @@ from scipy.sparse.csgraph import connected_components
 
 DEFAULTS = dict(
     K=20,             # rows used for a segment's end position / slope
-    dy_max=200,       # cap on extrapolation distance (rows)
+    dy_max=100,       # cap on extrapolation distance (rows)
+    slope_max=2.0,    # cap on |dx/dy| used for extrapolation
     w_col=0.15,       # cost per unit of RGB distance (px-equivalent)
-    share_max=40.0,   # extra incoming curves share an outgoing segment only if cost <= this; else they end
+    share_max=40.0,   # extra incoming curves share an outgoing segment only if |dx| <= this (px); else they end
     share=True,       # allow sharing at all
+    dedup_tails=True, # trim shared tails that run to the end alongside another curve
+    share_min_len=50, # ... and only for curves with >= this many rows on segments of their own (a short branch of
+                      # a jagged stroke that rejoins its curve must end there, not live on as a duplicate)
+    loop_max=300,     # branch curves up to this many own rows that merge back are folded into their parent
     gap_link=True,
     gap_max=1500, gap_dx=6.0, gap_dx_slope=0.06, gap_col=110.0,
     wide=6,           # runs wider than this emit both ends
-    simplify=1.0,
+    simplify=True,    # drop vertices on straight runs
     min_len=50.0,
     max_curves=300,
 )
@@ -64,7 +69,7 @@ def run_links(y, x0, x1):
 class _Segs:
     """Segments: chains of runs with one-to-one links."""
 
-    def __init__(self, y, x0, x1, a, b, image, K):
+    def __init__(self, y, x0, x1, a, b, image, K, wide=6, slope_max=2.0):
         n = len(y)
         outd = np.bincount(a, minlength=n)
         ind = np.bincount(b, minlength=n)
@@ -87,21 +92,29 @@ class _Segs:
         self.len = ends - starts + 1
         xc = (x0 + x1) / 2.0
         xs = xc[order]
-        cs = np.r_[0.0, np.cumsum(xs)]
+        # positions from narrow runs only (a wide run is a swing or two curves side by side); fall back to all
+        nw = ((x1 - x0)[order] <= wide).astype(float)
+        cw, cx = np.r_[0.0, np.cumsum(nw)], np.r_[0.0, np.cumsum(xs * nw)]
+        ca = np.r_[0.0, np.cumsum(xs)]
+
+        def mean(i, j):
+            w = cw[j] - cw[i]
+            return np.where(w > 0, (cx[j] - cx[i]) / np.maximum(w, 1e-9), (ca[j] - ca[i]) / np.maximum(j - i, 1))
         k = np.minimum(K, self.len)
-        mean = lambda i, j: (cs[j] - cs[i]) / np.maximum(j - i, 1)
         self.x_top = mean(starts, starts + k)
         self.x_bot = mean(ends + 1 - k, ends + 1)
         k2 = np.minimum(K, self.len // 2)
-        has = k2 >= 2
-        top2 = mean(starts + k2, starts + 2 * k2)
-        bot2 = mean(ends + 1 - 2 * k2, ends + 1 - k2)
-        self.slope_top = np.where(has, (top2 - mean(starts, starts + k2)) / np.maximum(k2, 1), 0.0)
-        self.slope_bot = np.where(has, (mean(ends + 1 - k2, ends + 1) - bot2) / np.maximum(k2, 1), 0.0)
-        if image is not None:
+        has = k2 >= 5
+        self.slope_top = np.clip(np.where(has, (mean(starts + k2, starts + 2 * k2) - mean(starts, starts + k2)) / np.maximum(k2, 1), 0.0), -slope_max, slope_max)
+        self.slope_bot = np.clip(np.where(has, (mean(ends + 1 - k2, ends + 1) - mean(ends + 1 - 2 * k2, ends + 1 - k2)) / np.maximum(k2, 1), 0.0), -slope_max, slope_max)
+        if image is not None:      # mean colour at the centres of narrow runs (wide ones may be two curves or a swing)
             col = image[y[order], np.clip(np.rint(xs).astype(int), 0, image.shape[1] - 1)].astype(float)
             seg_of = np.repeat(np.arange(self.n), self.len)
-            self.col = np.stack([np.bincount(seg_of, weights=col[:, c], minlength=self.n) for c in range(3)], 1) / self.len[:, None]
+            narrow = ((x1 - x0)[order] <= 4).astype(float)
+            wsum = np.bincount(seg_of, weights=narrow, minlength=self.n)
+            use = np.where(wsum[seg_of] > 0, narrow, 1.0)
+            tot = np.bincount(seg_of, weights=use, minlength=self.n)
+            self.col = np.stack([np.bincount(seg_of, weights=col[:, c] * use, minlength=self.n) for c in range(3)], 1) / tot[:, None]
         else:
             self.col = np.zeros((self.n, 3))
         self.y, self.x0, self.x1 = y, x0, x1
@@ -122,14 +135,13 @@ class _Segs:
 
 def track_curves(mask, image=None, return_info=False, **kw):
     """Curves (lists of (k, 2) [x, y] pieces) from a boolean mask. `image` (H, W, 3) adds colour cues."""
-    from skimage.measure import approximate_polygon
     p = {**DEFAULTS, **kw}
     y, x0, x1 = mask_runs(mask)
     info = {"runs": int(len(y)), "segments": 0, "events": 0, "curves": 0, "gap_links": 0}
     if len(y) == 0:
         return ([], info) if return_info else []
     a, b = run_links(y, x0, x1)
-    S = _Segs(y, x0, x1, a, b, image, p["K"])
+    S = _Segs(y, x0, x1, a, b, image, p["K"], p["wide"], p["slope_max"])
     info["segments"] = int(S.n)
 
     # junction events: components of (bottom of segment) -- (top of segment) links that are not chain links
@@ -159,10 +171,15 @@ def track_curves(mask, image=None, return_info=False, **kw):
 
     # curves: lists of segments; per segment the curves passing through it
     seg_curves = [[] for _ in range(S.n)]
-    curves, own = [], []          # own[c] = last segment the curve had to itself
-    ended = []
+    curves, own, own_len = [], [], []   # own[c] = last segment the curve had to itself; own_len[c] = rows on own segments
+    ended, parent = [], []              # parent: for a curve born at a branch, the curve it branched from
+
+    def new_curve(t, par=-1):
+        seg_curves[t].append(len(curves)); curves.append([int(t)]); own.append(int(t)); own_len.append(0)
+        ended.append(False); parent.append(par)
     for s in np.flatnonzero(~has_top_event):
-        seg_curves[s].append(len(curves)); curves.append([int(s)]); own.append(int(s)); ended.append(False)
+        new_curve(s)
+        own_len[-1] = int(S.len[s])
 
     K, dymax, wcol = p["K"], p["dy_max"], p["w_col"]
     for ye, ins, outs in events:
@@ -175,21 +192,26 @@ def track_curves(mask, image=None, return_info=False, **kw):
             continue
         cin = list(dict.fromkeys(cin))
         n, m = len(cin), len(outs)
-        C = np.zeros((n, m))
+        C, P = np.zeros((n, m)), np.zeros((n, m))
         for i, (c, o) in enumerate(cin):
             dy = min(ye - S.bot[o] + K, dymax)        # from the centre of o's last K rows to t's first K
             xp = S.x_bot[o] + S.slope_bot[o] * dy
             for j, t in enumerate(outs):
-                C[i, j] = abs(xp - S.x_top[t]) + wcol * float(np.linalg.norm(S.col[o] - S.col[t]))
-        ri, cj = linear_sum_assignment(C)
+                P[i, j] = abs(xp - S.x_top[t])
+                C[i, j] = P[i, j] + wcol * float(np.linalg.norm(S.col[o] - S.col[t]))
+        if n > m:      # merge: established curves get the outgoing segments first
+            young = np.array([own_len[c] < p["share_min_len"] for c, _ in cin])
+            ri, cj = linear_sum_assignment(C + 1e6 * young[:, None])
+        else:
+            ri, cj = linear_sum_assignment(C)
         assigned = {}
         for i, j in zip(ri, cj):
             assigned[i] = j
         for i in range(n):
             if i in assigned:
                 continue
-            j = int(np.argmin(C[i]))
-            if p["share"] and C[i, j] <= p["share_max"]:
+            j = int(np.argmin(P[i]))       # the merged segment's colour is a mix: share by position only
+            if p["share"] and P[i, j] <= p["share_max"] and own_len[cin[i][0]] >= p["share_min_len"]:
                 assigned[i] = j
             else:
                 ended[cin[i][0]] = True
@@ -199,10 +221,28 @@ def track_curves(mask, image=None, return_info=False, **kw):
             curves[c].append(int(outs[j])); seg_curves[outs[j]].append(c)
         for j, t in enumerate(outs):
             if j not in got:
-                seg_curves[t].append(len(curves)); curves.append([int(t)]); own.append(int(t)); ended.append(False)
+                new_curve(t, cin[int(np.argmin(C[:, j]))][0])
         for t in outs:
             if len(seg_curves[t]) == 1:
-                own[seg_curves[t][0]] = int(t)
+                c = seg_curves[t][0]
+                own[c] = int(t); own_len[c] += int(S.len[t])
+
+    # duplicate tails: a curve that shares every segment from some point to its end with another curve is a
+    # duplicate there (two curves rarely run on top of each other to the end); keep only the most established
+    if p["dedup_tails"]:
+        for c in sorted(range(len(curves)), key=lambda c: own_len[c]):
+            segs = curves[c]
+            i = len(segs)
+            while i > 1 and len(seg_curves[segs[i - 1]]) > 1:
+                i -= 1
+            if i == len(segs):
+                continue
+            if own_len[c] >= max(own_len[d] for d in seg_curves[segs[-1]]):
+                continue
+            for t in segs[i:]:
+                seg_curves[t].remove(c)
+            curves[c] = segs[:i]
+            ended[c] = True
 
     # gap linking: open ends -> starts (curves whose first segment has no junction above) further down
     nxt = {}
@@ -240,6 +280,17 @@ def track_curves(mask, image=None, return_info=False, **kw):
                 nxt[c] = d; has_n.add(c); has_p.add(d); head[root(d)] = root(c)
     info["gap_links"] = len(nxt)
 
+    # loops: a short curve that branched off a curve and ended by merging again (a spike or a doubled stroke)
+    # goes back into its parent as an extra piece instead of standing as a curve of its own
+    absorbed, linked = {}, set(nxt) | set(nxt.values())
+    for c in range(len(curves)):
+        if parent[c] >= 0 and ended[c] and own_len[c] <= p["loop_max"] and c not in linked:
+            r = parent[c]
+            while r in absorbed:
+                r = absorbed[r]
+            absorbed[c] = r
+    info["loops"] = len(absorbed)
+
     # assemble: follow gap links; consecutive segments of a curve form one piece
     is_target = set(nxt.values())
     cache = {}
@@ -249,16 +300,24 @@ def track_curves(mask, image=None, return_info=False, **kw):
             cache[s] = S.points(s, p["wide"])
         return cache[s]
 
+    def piece_of(cc):
+        pts = np.concatenate([seg_pts(s) for s in curves[cc]])
+        if p["simplify"] and len(pts) > 2:
+            d = np.diff(pts, axis=0)
+            pts = pts[np.r_[True, (d[1:] != d[:-1]).any(1), True]]
+        return pts
+
+    extra = {}
+    for c, r in absorbed.items():
+        extra.setdefault(r, []).append(c)
     out = []
     for c in range(len(curves)):
-        if c in is_target:
+        if c in is_target or c in absorbed:
             continue
         pieces, cur = [], c
         while cur is not None:
-            pts = np.concatenate([seg_pts(s) for s in curves[cur]])
-            if p["simplify"] and len(pts) > 2:
-                pts = approximate_polygon(pts, p["simplify"])
-            pieces.append(pts)
+            pieces.append(piece_of(cur))
+            pieces += [piece_of(e) for e in extra.get(cur, [])]
             cur = nxt.get(cur)
         L = sum(float(np.hypot(*np.diff(q, axis=0).T).sum()) for q in pieces if len(q) > 1)
         if L >= p["min_len"]:
