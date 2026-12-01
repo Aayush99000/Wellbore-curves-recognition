@@ -61,18 +61,26 @@ def _cover(src, dst, ns, nd, tau):
     anyc = np.zeros(ns)
     if ns == 0 or nd == 0:
         return cov, anyc
-    sp, sl = np.concatenate([q for _, q in src]), np.concatenate([np.full(len(q), i) for i, (_, q) in enumerate(src)])
-    dp, dl = np.concatenate([q for _, q in dst]), np.concatenate([np.full(len(q), j) for j, (_, q) in enumerate(dst)])
-    m = cKDTree(sp).sparse_distance_matrix(cKDTree(dp), tau, output_type="ndarray")   # keeps distance-0 pairs
-    r, c = m["i"].astype(np.int64), m["j"].astype(np.int64)
-    if len(r) == 0:
-        return cov, anyc
-    pairs = np.unique(np.column_stack([r, dl[c]]), axis=0)          # (src point, dst curve)
-    np.add.at(cov, (sl[pairs[:, 0]], pairs[:, 1]), 1)
-    hit = np.unique(r)
-    np.add.at(anyc, sl[hit], 1)
-    n = np.bincount(sl, minlength=ns).astype(float)
-    return cov / n[:, None], anyc / n
+    # nearest-neighbour distance from every src point to each dst curve, only for curve pairs whose
+    # bounding boxes come within tau (most pairs in a window sit in different tracks)
+    lo_s = np.array([q.min(0) for _, q in src]); hi_s = np.array([q.max(0) for _, q in src])
+    lo_d = np.array([q.min(0) for _, q in dst]); hi_d = np.array([q.max(0) for _, q in dst])
+    near = ((lo_s[:, None] <= hi_d[None] + tau) & (lo_d[None] <= hi_s[:, None] + tau)).all(-1)
+    trees = {}
+    for i, (_, q) in enumerate(src):
+        js = np.flatnonzero(near[i])
+        if len(js) == 0:
+            continue
+        best = np.full(len(q), np.inf)
+        for j in js:
+            if j not in trees:
+                trees[j] = cKDTree(dst[j][1])
+            d, _ = trees[j].query(q, distance_upper_bound=tau + 1e-6)
+            ok = d <= tau
+            cov[i, j] = ok.mean()
+            best = np.minimum(best, d)
+        anyc[i] = (best <= tau).mean()
+    return cov, anyc
 
 
 def score_window(gt, pr, tau=TAU):
@@ -106,32 +114,34 @@ def score_window(gt, pr, tau=TAU):
     }
 
 
-def breakdown_well(gt_curves, pred_curves, zone, wid=None, pred_only_windows=False):
-    """Per-window DataFrame for one well. Curves may be JSON strings or parsed lists of pieces."""
+def breakdown_well(gt_curves, pred_curves, zone, wid=None):
+    """Per-window DataFrame for one well, over every window that holds a truth or a predicted curve
+    (`has_gt` tells which). Curves may be JSON strings or parsed lists of pieces."""
     if isinstance(gt_curves, str):
         gt_curves = parse_curves(gt_curves)
     if isinstance(pred_curves, str):
         pred_curves = parse_curves(pred_curves)
     zone = parse_zone(zone)
     gw, pw = window_points(gt_curves, zone), window_points(pred_curves, zone)
-    wins = sorted(set(gw) | set(pw)) if pred_only_windows else sorted(gw)
     rows = []
-    for w in wins:
+    for w in sorted(set(gw) | set(pw)):
         r = score_window(gw.get(w, []), pw.get(w, []))
-        r["id"], r["window"] = wid, w
+        r["id"], r["window"], r["has_gt"] = wid, w, w in gw
         rows.append(r)
-    cols = ["id", "window"] + [c for c in (rows[0] if rows else {}) if c not in ("id", "window")]
-    return pd.DataFrame(rows, columns=cols if rows else ["id", "window", "score"])
+    if not rows:
+        return pd.DataFrame(columns=["id", "window", "has_gt", "score"])
+    cols = ["id", "window", "has_gt"] + [c for c in rows[0] if c not in ("id", "window", "has_gt")]
+    return pd.DataFrame(rows, columns=cols)
 
 
 def _bw(args):
     return breakdown_well(*args)
 
 
-def breakdown(solution, submission, procs=1, pred_only_windows=False):
+def breakdown(solution, submission, procs=1):
     """Per-window breakdown for every well. solution: id, curves, zone; submission: id, curves."""
     sub = dict(zip(submission["id"], submission["curves"]))
-    jobs = [(c, sub.get(i, "[]"), z, i, pred_only_windows) for i, c, z in zip(solution["id"], solution["curves"], solution["zone"])]
+    jobs = [(c, sub.get(i, "[]"), z, i) for i, c, z in zip(solution["id"], solution["curves"], solution["zone"])]
     if procs > 1:
         import multiprocessing as mp
         with mp.get_context("fork").Pool(procs) as pool:
@@ -141,8 +151,12 @@ def breakdown(solution, submission, procs=1, pred_only_windows=False):
     return pd.concat(parts, ignore_index=True)
 
 
-def summarize(win):
-    """One-line summary of a per-window breakdown: score (mean of well means) and error counts."""
+def summarize(win, pred_only_windows=False):
+    """One-line summary of a per-window breakdown: score (mean of well means) and error counts.
+    By default only windows with a truth curve count; `pred_only_windows=True` also counts windows
+    that hold only predictions (they score 0)."""
+    if not pred_only_windows:
+        win = win[win["has_gt"]]
     well = win.groupby("id")["score"].mean()
     s = {"score": float(well.mean()), "wells": int(well.size), "windows": int(len(win))}
     for c in ("n_gt", "n_pred", "tp", "fn", "fp", "fn_found", "fn_lost", "fp_on_truth", "fp_off_truth",

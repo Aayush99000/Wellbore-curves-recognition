@@ -44,13 +44,15 @@ def baseline_curves(mask, image=None, link=True, min_link=20, min_track=100, max
                     gap_max=1500, col_max=110, return_info=False):
     """Curves (lists of (k, 2) float [x, y] pieces) from a boolean mask (H, W).
     `image` (H, W, 3) gives the colour used for linking; without it colour is ignored.
-    `link=False` skips step 4 (one curve per skeleton component)."""
+    `link=False` skips step 4 (one curve per skeleton component); `link="both"` returns
+    (linked, unlinked) from a single skeleton pass."""
     from skimage.measure import approximate_polygon
     ys, xs, a, b = skeleton_graph(mask)
     n = len(ys)
     info = {"skeleton_px": int(n), "components": 0, "chains": 0, "links": 0}
+    empty = ([], []) if link == "both" else []
     if n < min_link:
-        return (([], info) if return_info else [])
+        return ((empty, info) if return_info else empty)
     deg = np.bincount(a, minlength=n) + np.bincount(b, minlength=n)
     ncomp, comp = connected_components(coo_matrix((np.ones(len(a), np.int8), (a, b)), shape=(n, n)), directed=False)
     nj = (deg[a] < 3) & (deg[b] < 3)
@@ -70,7 +72,16 @@ def baseline_curves(mask, image=None, link=True, min_link=20, min_track=100, max
     info["components"] = int(len(comps))
     info["chains"] = int(sum(len(v) for v in parts.values()))
     if len(comps) == 0:
-        return (([], info) if return_info else [])
+        return ((empty, info) if return_info else empty)
+    def assemble(root_of):
+        tracks = {}
+        for c in comps:
+            tracks.setdefault(root_of(int(c)), []).append(int(c))
+        items = [(sum(int(size[c]) for c in v), v) for v in tracks.values()]
+        items = sorted([t for t in items if t[0] >= min_track], key=lambda t: -t[0])
+        return [[p for c in v for p in parts[c]] for _, v in items[:max_curves]]
+
+    unlinked = assemble(lambda c: c) if link == "both" else None
     root = {int(c): int(c) for c in comps}
 
     def find_root(x):
@@ -119,10 +130,7 @@ def baseline_curves(mask, image=None, link=True, min_link=20, min_track=100, max
             has_next.add(i)
             has_prev.add(j)
             info["links"] += 1
-    tracks = {}
-    for c in comps:
-        tracks.setdefault(find_root(int(c)), []).append(int(c))
-    items = [(sum(int(size[c]) for c in v), v) for v in tracks.values()]
-    items = sorted([t for t in items if t[0] >= min_track], key=lambda t: -t[0])
-    out = [[p for c in v for p in parts[c]] for _, v in items[:max_curves]]
+    out = assemble(find_root)
+    if link == "both":
+        out = (out, unlinked)
     return (out, info) if return_info else out
