@@ -34,15 +34,51 @@ PART = 0.2          # "covers a meaningful part" for split / merge
 FOUND = 0.5         # "mostly covered" for fn_found / fp_on_truth
 
 
-def window_points(curves, zone, window=WINDOW, min_len=MIN_LEN):
-    """{window: [(curve index, (m, 2) points), ...]} after 1 px resampling and zone clipping."""
+RULE = "curve"      # how MIN_LEN is applied; notebook 03 checks which one matches metric.py
+RULES = ("curve", "piece", "piece_raw")
+
+
+def _runs(pts, keep):
+    """Split (m, 2) points into maximal runs where `keep` is True."""
+    idx = np.flatnonzero(keep)
+    if len(idx) == 0:
+        return []
+    return np.split(pts[idx], np.flatnonzero(np.diff(idx) > 1) + 1)
+
+
+def window_points(curves, zone, window=WINDOW, min_len=MIN_LEN, rule=None):
+    """{window: [(curve index, (m, 2) points), ...]} after 1 px resampling and zone clipping.
+
+    `rule` says where the MIN_LEN filter applies:
+    - "curve":     a curve counts in a window if it keeps >= min_len points there;
+    - "piece":     additionally, every continuous run (piece between nulls, clipped to the zone, cut at
+                   window borders) with < min_len points is dropped first;
+    - "piece_raw": pieces shorter than min_len px (before clipping) are dropped, then the "curve" rule.
+    """
+    rule = rule or RULE
     out = {}
     for k, pieces in enumerate(curves):
-        pts = [resample_piece(p, 1.0) for p in pieces if len(p)]
+        if rule == "piece_raw":
+            pieces = [p for p in pieces if len(p) > 1 and float(np.hypot(*np.diff(np.asarray(p, float), axis=0).T).sum()) >= min_len]
+        pts = []
+        for p in pieces:
+            if not len(p):
+                continue
+            q = resample_piece(p, 1.0)
+            if rule == "piece":
+                wq = np.floor(q[:, 1] / window)
+                keep = in_zone(q, zone)
+                for r in _runs(np.column_stack([q, wq]), keep):
+                    for s in np.split(r, np.flatnonzero(np.diff(r[:, 2])) + 1):
+                        if len(s) >= min_len:
+                            pts.append(s[:, :2])
+            else:
+                pts.append(q)
         if not pts:
             continue
         pts = np.concatenate(pts)
-        pts = pts[in_zone(pts, zone)]
+        if rule != "piece":
+            pts = pts[in_zone(pts, zone)]
         if len(pts) == 0:
             continue
         w = np.floor(pts[:, 1] / window).astype(int)
@@ -114,7 +150,7 @@ def score_window(gt, pr, tau=TAU):
     }
 
 
-def breakdown_well(gt_curves, pred_curves, zone, wid=None):
+def breakdown_well(gt_curves, pred_curves, zone, wid=None, rule=None):
     """Per-window DataFrame for one well, over every window that holds a truth or a predicted curve
     (`has_gt` tells which). Curves may be JSON strings or parsed lists of pieces."""
     if isinstance(gt_curves, str):
@@ -122,7 +158,7 @@ def breakdown_well(gt_curves, pred_curves, zone, wid=None):
     if isinstance(pred_curves, str):
         pred_curves = parse_curves(pred_curves)
     zone = parse_zone(zone)
-    gw, pw = window_points(gt_curves, zone), window_points(pred_curves, zone)
+    gw, pw = window_points(gt_curves, zone, rule=rule), window_points(pred_curves, zone, rule=rule)
     rows = []
     for w in sorted(set(gw) | set(pw)):
         r = score_window(gw.get(w, []), pw.get(w, []))
@@ -138,10 +174,10 @@ def _bw(args):
     return breakdown_well(*args)
 
 
-def breakdown(solution, submission, procs=1):
+def breakdown(solution, submission, procs=1, rule=None):
     """Per-window breakdown for every well. solution: id, curves, zone; submission: id, curves."""
     sub = dict(zip(submission["id"], submission["curves"]))
-    jobs = [(c, sub.get(i, "[]"), z, i) for i, c, z in zip(solution["id"], solution["curves"], solution["zone"])]
+    jobs = [(c, sub.get(i, "[]"), z, i, rule) for i, c, z in zip(solution["id"], solution["curves"], solution["zone"])]
     if procs > 1:
         import multiprocessing as mp
         with mp.get_context("fork").Pool(procs) as pool:
