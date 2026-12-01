@@ -26,10 +26,12 @@ DEFAULTS = dict(
     share_max=40.0,   # extra incoming curves share an outgoing segment only if |dx| <= this (px); else they end
     share=True,       # allow sharing at all
     dedup_tails=True, # trim shared tails that run to the end alongside another curve
+    swap_dead_ends=True,
     share_min_len=50, # ... and only for curves with >= this many rows on segments of their own (a short branch of
                       # a jagged stroke that rejoins its curve must end there, not live on as a duplicate)
     loop_max=300,     # branch curves up to this many own rows that merge back are folded into their parent
     gap_link=True,
+    bridge_max=40,    # gaps up to this many rows are bridged with a straight segment instead of a null
     gap_max=1500, gap_dx=6.0, gap_dx_slope=0.06, gap_col=110.0,
     wide=6,           # runs wider than this emit both ends
     simplify=True,    # drop vertices on straight runs
@@ -135,8 +137,12 @@ class _Segs:
 
 def track_curves(mask, image=None, return_info=False, **kw):
     """Curves (lists of (k, 2) [x, y] pieces) from a boolean mask. `image` (H, W, 3) adds colour cues."""
+    return track_runs(*mask_runs(mask), image=image, return_info=return_info, **kw)
+
+
+def track_runs(y, x0, x1, image=None, return_info=False, **kw):
+    """`track_curves` on runs given directly: (y, x0, x1) int arrays sorted by y then x0, disjoint per row."""
     p = {**DEFAULTS, **kw}
-    y, x0, x1 = mask_runs(mask)
     info = {"runs": int(len(y)), "segments": 0, "events": 0, "curves": 0, "gap_links": 0}
     if len(y) == 0:
         return ([], info) if return_info else []
@@ -172,11 +178,13 @@ def track_curves(mask, image=None, return_info=False, **kw):
     # curves: lists of segments; per segment the curves passing through it
     seg_curves = [[] for _ in range(S.n)]
     curves, own, own_len = [], [], []   # own[c] = last segment the curve had to itself; own_len[c] = rows on own segments
-    ended, parent = [], []              # parent: for a curve born at a branch, the curve it branched from
+    ended, parent, bpos = [], [], []    # parent: the curve a branch-born curve split from; bpos: index in the
+                                        # parent's segment list of the parent's own continuation at that branch
 
     def new_curve(t, par=-1):
         seg_curves[t].append(len(curves)); curves.append([int(t)]); own.append(int(t)); own_len.append(0)
         ended.append(False); parent.append(par)
+        bpos.append(len(curves[par]) - 1 if par >= 0 and curves[par] and curves[par][-1] != t else -1)
     for s in np.flatnonzero(~has_top_event):
         new_curve(s)
         own_len[-1] = int(S.len[s])
@@ -221,11 +229,54 @@ def track_curves(mask, image=None, return_info=False, **kw):
             curves[c].append(int(outs[j])); seg_curves[outs[j]].append(c)
         for j, t in enumerate(outs):
             if j not in got:
-                new_curve(t, cin[int(np.argmin(C[:, j]))][0])
+                par = cin[int(np.argmin(C[:, j]))][0]
+                new_curve(t, par if not ended[par] else -1)
         for t in outs:
             if len(seg_curves[t]) == 1:
                 c = seg_curves[t][0]
                 own[c] = int(t); own_len[c] += int(S.len[t])
+
+    # dead-end arms: if a curve branched and the arm it kept dead-ends within loop_max rows while the other
+    # branch lives on, the other branch was the real continuation (e.g. a big horizontal jump drawn over a few
+    # rows): swap them, so the short arm becomes the branch
+    if p["swap_dead_ends"]:
+        children = {}
+        for e in range(len(curves)):
+            if parent[e] >= 0:
+                children.setdefault(parent[e], []).append(e)
+        for d in range(len(curves)):
+            c, k = parent[d], bpos[d]
+            if c < 0 or k < 0 or k >= len(curves[c]):
+                continue
+            arm = curves[c][k:]
+            if has_bot_event[arm[-1]] or ended[c]:
+                continue
+            arm_rows = int(sum(S.len[t] for t in arm))
+            d_rows = int(sum(S.len[t] for t in curves[d]))
+            if arm_rows > p["loop_max"] or d_rows <= arm_rows:
+                continue
+            for t in arm:
+                seg_curves[t] = [d if x == c else x for x in seg_curves[t]]
+            for t in curves[d]:
+                seg_curves[t] = [c if x == d else x for x in seg_curves[t]]
+            curves[c], curves[d] = curves[c][:k] + curves[d], arm
+            own_len[c], own_len[d] = own_len[c] - arm_rows + own_len[d], arm_rows
+            own[c], own[d] = own[d], arm[-1]
+            ended[c], ended[d] = ended[d], True
+            bpos[d] = -1
+            # branches born on the arm now hang off d; branches born on d's old segments now hang off c
+            ch_c, ch_d = children.get(c, []), children.get(d, [])
+            new_c, new_d = [], []
+            for e in ch_c:
+                if e == d:
+                    continue
+                if bpos[e] >= k:
+                    parent[e], bpos[e] = d, bpos[e] - k; new_d.append(e)
+                else:
+                    new_c.append(e)
+            for e in ch_d:
+                parent[e], bpos[e] = c, (bpos[e] + k if bpos[e] >= 0 else -1); new_c.append(e)
+            children[c], children[d] = new_c, new_d
 
     # duplicate tails: a curve that shares every segment from some point to its end with another curve is a
     # duplicate there (two curves rarely run on top of each other to the end); keep only the most established
@@ -280,11 +331,11 @@ def track_curves(mask, image=None, return_info=False, **kw):
                 nxt[c] = d; has_n.add(c); has_p.add(d); head[root(d)] = root(c)
     info["gap_links"] = len(nxt)
 
-    # loops: a short curve that branched off a curve and ended by merging again (a spike or a doubled stroke)
-    # goes back into its parent as an extra piece instead of standing as a curve of its own
+    # loops and stubs: a short curve that branched off a curve and then merged again or dead-ended (a spike, a
+    # doubled stroke, the stub of a jump) goes back into its parent as an extra piece, not a curve of its own
     absorbed, linked = {}, set(nxt) | set(nxt.values())
     for c in range(len(curves)):
-        if parent[c] >= 0 and ended[c] and own_len[c] <= p["loop_max"] and c not in linked:
+        if parent[c] >= 0 and own_len[c] <= p["loop_max"] and c not in linked and (ended[c] or not has_bot_event[curves[c][-1]]):
             r = parent[c]
             while r in absorbed:
                 r = absorbed[r]
@@ -314,11 +365,16 @@ def track_curves(mask, image=None, return_info=False, **kw):
     for c in range(len(curves)):
         if c in is_target or c in absorbed:
             continue
-        pieces, cur = [], c
+        main, extras, cur, prev = [], [], c, None
         while cur is not None:
-            pieces.append(piece_of(cur))
-            pieces += [piece_of(e) for e in extra.get(cur, [])]
-            cur = nxt.get(cur)
+            q = piece_of(cur)
+            if prev is not None and S.top[curves[cur][0]] - S.bot[curves[prev][-1]] <= p["bridge_max"]:
+                main[-1] = np.vstack([main[-1], q])      # short gap: join with a straight segment, no null
+            else:
+                main.append(q)
+            extras += [piece_of(e) for e in extra.get(cur, [])]
+            prev, cur = cur, nxt.get(cur)
+        pieces = main + extras
         L = sum(float(np.hypot(*np.diff(q, axis=0).T).sum()) for q in pieces if len(q) > 1)
         if L >= p["min_len"]:
             out.append((L, pieces))
@@ -348,3 +404,118 @@ def cut_by_zone(curves, zone):
                     parts.setdefault(int(r[0]), []).append(seg)
         out += list(parts.values())
     return out
+
+
+def ink_classes(mask, image, max_k=6, merge_de=22.0, min_frac=0.01, light_L=82.0, sample=200000, seed=0):
+    """Cluster the ink colours under the mask (k-means in Lab, close clusters merged, tiny ones dropped).
+    Returns (per-pixel class for np.nonzero(mask) order with -1 = light / not ink, Lab centres)."""
+    from scipy.cluster.vq import kmeans2
+    from skimage.color import rgb2lab
+    ys, xs = np.nonzero(mask)
+    if len(ys) == 0:
+        return np.zeros(0, int), np.zeros((0, 3))
+    lab = rgb2lab(image[ys, xs][None].astype(np.uint8))[0]
+    ink = lab[:, 0] < light_L
+    if ink.sum() < 100:
+        return np.where(ink, 0, -1), np.zeros((1, 3))
+    rng = np.random.default_rng(seed)
+    pool = np.flatnonzero(ink)
+    pick = pool if len(pool) <= sample else rng.choice(pool, sample, replace=False)
+    k = min(max_k, len(pick))
+    cent, lbl = kmeans2(lab[pick], k, minit="++", seed=seed)
+    size = np.bincount(lbl, minlength=k).astype(float)
+    root = list(range(k))
+
+    def r(i):
+        while root[i] != i:
+            i = root[i]
+        return i
+    for i in range(k):
+        for j in range(i + 1, k):
+            if size[i] and size[j] and np.linalg.norm(cent[i] - cent[j]) < merge_de:
+                root[r(j)] = r(i)
+    groups = {}
+    for i in range(k):
+        if size[i]:
+            groups.setdefault(r(i), []).append(i)
+    cents = np.array([np.average(cent[g], axis=0, weights=size[g]) for g in groups.values()])
+    gsize = np.array([size[g].sum() for g in groups.values()])
+    cents = cents[gsize >= min_frac * gsize.sum()]
+    cls = np.argmin(((lab[:, None] - cents[None]) ** 2).sum(-1), 1)
+    cls[~ink] = -1
+    return cls, cents
+
+
+def colour_runs(mask, image, **kw):
+    """Runs of the mask split by ink colour: (y, x0, x1, class), sorted by y then x0.
+
+    Every run is cut where the ink colour changes; light pixels inside a run take the colour of the nearest
+    ink pixel of that run. Runs without any ink (dash gaps, light edges) take the colour of the runs they
+    touch above and below (majority over each connected group of such runs)."""
+    cls_px, cents = ink_classes(mask, image, **kw)
+    y, x0, x1 = mask_runs(mask)
+    n = len(y)
+    if n == 0 or len(cents) <= 1:
+        return y, x0, x1, np.zeros(n, int)
+    # pixels of the runs in np.nonzero order (row-major) == runs sorted by (y, x0) expanded
+    ln = x1 - x0 + 1
+    rid = np.repeat(np.arange(n), ln)
+    px = (np.arange(ln.sum()) - np.repeat(np.cumsum(ln) - ln, ln)) + np.repeat(x0, ln)
+    c = cls_px.copy()
+    # fill -1 inside runs: forward fill then backward fill, restricted to the run
+    idx = np.where(c >= 0, np.arange(len(c)), -1)
+    ff = np.maximum.accumulate(idx)
+    ok = (ff >= 0) & (rid[np.maximum(ff, 0)] == rid)
+    fwd = np.where(ok, c[np.maximum(ff, 0)], -1)
+    idx_b = np.where(c >= 0, np.arange(len(c)), len(c))
+    bb = np.minimum.accumulate(idx_b[::-1])[::-1]
+    okb = (bb < len(c)) & (rid[np.minimum(bb, len(c) - 1)] == rid)
+    bwd = np.where(okb, c[np.minimum(bb, len(c) - 1)], -1)
+    dist_f = np.where(ok, np.arange(len(c)) - ff, 1 << 30)
+    dist_b = np.where(okb, bb - np.arange(len(c)), 1 << 30)
+    c = np.where(c >= 0, c, np.where(dist_f <= dist_b, fwd, bwd))
+    # runs with no ink at all: label by touching runs
+    run_lab = np.full(n, -1)
+    has = np.bincount(rid, weights=(c >= 0), minlength=n) > 0
+    if (~has).any():
+        a, b = run_links(y, x0, x1)
+        first_cls = np.full(n, -1)
+        first_cls[rid[::-1]] = c[::-1]          # some class of each labelled run (for propagation)
+        un = ~has
+        both = un[a] & un[b]
+        _, comp = connected_components(coo_matrix((np.ones(both.sum(), np.int8), (a[both], b[both])), shape=(n, n)),
+                                       directed=False)
+        e1 = un[a] & has[b]; e2 = un[b] & has[a]
+        cc = np.r_[comp[a[e1]], comp[b[e2]]]
+        kk = np.r_[first_cls[b[e1]], first_cls[a[e2]]]
+        if len(cc):
+            nk = len(cents)
+            votes = np.zeros((comp.max() + 1, nk))
+            np.add.at(votes, (cc, kk), 1)
+            best = np.where(votes.sum(1) > 0, votes.argmax(1), -1)
+            run_lab[un] = best[comp[un]]
+        rows_un = un[rid]
+        c = np.where(rows_un, run_lab[rid], c)
+    # split runs where the class changes
+    cut = np.r_[True, (rid[1:] != rid[:-1]) | (c[1:] != c[:-1])]
+    st = np.flatnonzero(cut)
+    en = np.r_[st[1:], len(c)] - 1
+    return y[rid[st]], px[st], px[en], c[st]
+
+
+def track_curves_layers(mask, image, return_info=False, layer_kw=None, **kw):
+    """`track_curves` on every ink colour of the mask separately (see `colour_runs`); all curves together.
+    Runs that could not be given a colour are tracked as one more layer."""
+    y, x0, x1, cl = colour_runs(mask, image, **(layer_kw or {}))
+    p = {**DEFAULTS, **kw}
+    allc, infos = [], []
+    for k in np.unique(cl):
+        sel = cl == k
+        cs, inf = track_runs(y[sel], x0[sel], x1[sel], image=image, return_info=True, **{**kw, "max_curves": 100000})
+        allc += cs
+        infos.append(inf)
+    allc.sort(key=lambda c: -sum(float(np.hypot(*np.diff(q, axis=0).T).sum()) for q in c if len(q) > 1))
+    allc = allc[:p["max_curves"]]
+    info = {"layers": len(infos), "curves": len(allc),
+            **{k: sum(i.get(k, 0) for i in infos) for k in ("runs", "segments", "events", "gap_links", "loops")}}
+    return (allc, info) if return_info else allc

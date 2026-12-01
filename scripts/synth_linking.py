@@ -32,6 +32,12 @@ scenes = {
  "jagged spikes": ([np.column_stack([200 + np.where(rng.random(len(ys)) < 0.05, rng.integers(20, 200, len(ys)), 0) + np.cumsum(rng.normal(0, 1, len(ys))).clip(-50, 50), ys])], [BLACK]),
  "3 parallel + 1 crossing all": ([curve(lambda y: 150 + 0 * y), curve(lambda y: 300 + 0 * y), curve(lambda y: 450 + 0 * y), curve(lambda y: 100 + 400 * y / H)], [RED, BLUE, GREEN, BLACK]),
 }
+def jumpy(y):    # big horizontal jumps drawn over a few rows
+    x = 300 + 40 * np.sin(y / 900)
+    for y0, dx in ((1200, 250), (2600, -230), (4100, 200), (5300, -260)):
+        x = x + dx * np.clip((y - y0) / 6, 0, 1)
+    return x
+scenes["big jumps over 6 rows, neighbour"] = ([curve(jumpy), curve(lambda y: 80 + 0 * y)], [BLACK, RED])
 gapf = {0: lambda c: [c[:500], c[530:1000], c[1040:]]}
 scenes["gaps of 120-160 rows"] = ([curve(lambda y: 300 + 50 * np.sin(y / 700))], [BLACK], gapf)
 
