@@ -1,0 +1,153 @@
+"""A transparent re-implementation of Curve-PQ that also says *why* a window lost points.
+
+The official metric.py ships as a compiled blob, so this follows its description:
+curves are resampled every 1 px, clipped to the zone and cut into 1600-row windows; in each window a
+curve counts if it keeps >= 50 points; for every (truth, prediction) pair
+    precision = share of the prediction's points within TAU px of the truth curve,
+    recall    = share of the truth curve's points within TAU px of the prediction,
+    F = harmonic mean; Hungarian matching on F keeps pairs with F >= 0.5;
+    window score = sum(F) / (TP + 0.5 FN + 0.5 FP); well = mean over windows; total = mean over wells.
+Check it against metric.score (notebook 03) before trusting absolute numbers; the breakdown columns
+are what it is for.
+
+Breakdown per window (on top of TP / FN / FP):
+- fn_found:  missed truth curves whose pixels the prediction does cover (>= 50 % of points within TAU of
+             some predicted curve) -> a grouping problem (split or merged), not a detection problem
+- fn_lost:   missed truth curves that are mostly not covered -> detection problem
+- fp_on_truth: unmatched predictions lying mostly on truth curves -> fragments / duplicates
+- fp_off_truth: unmatched predictions mostly away from every truth curve -> false detections
+             (or real but unannotated curves)
+- split:     truth curves covered (>= 20 % each) by two or more predicted curves
+- merge:     predicted curves that cover >= 20 % of two or more truth curves
+- weak_tp:   matched pairs with F < 0.8
+"""
+import numpy as np
+import pandas as pd
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial import cKDTree
+
+from .data import WINDOW, parse_curves, parse_zone
+from .geometry import in_zone, resample_piece
+
+TAU, MIN_LEN, PAIR_F_MIN = 4.0, 50, 0.5
+PART = 0.2          # "covers a meaningful part" for split / merge
+FOUND = 0.5         # "mostly covered" for fn_found / fp_on_truth
+
+
+def window_points(curves, zone, window=WINDOW, min_len=MIN_LEN):
+    """{window: [(curve index, (m, 2) points), ...]} after 1 px resampling and zone clipping."""
+    out = {}
+    for k, pieces in enumerate(curves):
+        pts = [resample_piece(p, 1.0) for p in pieces if len(p)]
+        if not pts:
+            continue
+        pts = np.concatenate(pts)
+        pts = pts[in_zone(pts, zone)]
+        if len(pts) == 0:
+            continue
+        w = np.floor(pts[:, 1] / window).astype(int)
+        order = np.argsort(w, kind="stable")
+        w, pts = w[order], pts[order]
+        cuts = np.flatnonzero(np.diff(w)) + 1
+        for wi, q in zip(np.split(w, cuts), np.split(pts, cuts)):
+            if len(q) >= min_len:
+                out.setdefault(int(wi[0]), []).append((k, q))
+    return out
+
+
+def _cover(src, dst, ns, nd, tau):
+    """cov[i, j] = share of points of src curve i within tau of dst curve j; any[i] = share near any dst."""
+    cov = np.zeros((ns, nd))
+    anyc = np.zeros(ns)
+    if ns == 0 or nd == 0:
+        return cov, anyc
+    sp, sl = np.concatenate([q for _, q in src]), np.concatenate([np.full(len(q), i) for i, (_, q) in enumerate(src)])
+    dp, dl = np.concatenate([q for _, q in dst]), np.concatenate([np.full(len(q), j) for j, (_, q) in enumerate(dst)])
+    m = cKDTree(sp).sparse_distance_matrix(cKDTree(dp), tau, output_type="ndarray")   # keeps distance-0 pairs
+    r, c = m["i"].astype(np.int64), m["j"].astype(np.int64)
+    if len(r) == 0:
+        return cov, anyc
+    pairs = np.unique(np.column_stack([r, dl[c]]), axis=0)          # (src point, dst curve)
+    np.add.at(cov, (sl[pairs[:, 0]], pairs[:, 1]), 1)
+    hit = np.unique(r)
+    np.add.at(anyc, sl[hit], 1)
+    n = np.bincount(sl, minlength=ns).astype(float)
+    return cov / n[:, None], anyc / n
+
+
+def score_window(gt, pr, tau=TAU):
+    """Score and breakdown of one window. gt, pr: lists of (curve index, points)."""
+    ng, npd = len(gt), len(pr)
+    rec, rec_any = _cover(gt, pr, ng, npd, tau)       # rec[g, p]: share of g near p
+    prc, prc_any = _cover(pr, gt, npd, ng, tau)       # prc[p, g]: share of p near g
+    prc = prc.T                                       # -> [g, p]
+    F = np.where(rec + prc > 0, 2 * rec * prc / np.maximum(rec + prc, 1e-12), 0.0)
+    tp_g, tp_p, f_tp = [], [], []
+    if ng and npd:
+        gi, pi = linear_sum_assignment(-F)
+        keep = F[gi, pi] >= PAIR_F_MIN
+        tp_g, tp_p, f_tp = gi[keep], pi[keep], F[gi, pi][keep]
+    tp = len(f_tp)
+    fn_idx = np.setdiff1d(np.arange(ng), tp_g)
+    fp_idx = np.setdiff1d(np.arange(npd), tp_p)
+    denom = tp + 0.5 * len(fn_idx) + 0.5 * len(fp_idx)
+    return {
+        "n_gt": ng, "n_pred": npd, "tp": tp, "fn": len(fn_idx), "fp": len(fp_idx),
+        "sum_f": float(np.sum(f_tp)), "score": float(np.sum(f_tp) / denom) if denom else np.nan,
+        "fn_found": int((rec_any[fn_idx] >= FOUND).sum()) if ng else 0,
+        "fn_lost": int((rec_any[fn_idx] < FOUND).sum()) if ng else 0,
+        "fp_on_truth": int((prc_any[fp_idx] >= FOUND).sum()) if npd else 0,
+        "fp_off_truth": int((prc_any[fp_idx] < FOUND).sum()) if npd else 0,
+        "split": int(((rec >= PART).sum(1) >= 2).sum()) if ng and npd else 0,
+        "merge": int(((rec >= PART).sum(0) >= 2).sum()) if ng and npd else 0,
+        "weak_tp": int((np.asarray(f_tp) < 0.8).sum()),
+        "mean_recall_px": float(rec_any.mean()) if ng else np.nan,
+        "mean_precision_px": float(prc_any.mean()) if npd else np.nan,
+    }
+
+
+def breakdown_well(gt_curves, pred_curves, zone, wid=None, pred_only_windows=False):
+    """Per-window DataFrame for one well. Curves may be JSON strings or parsed lists of pieces."""
+    if isinstance(gt_curves, str):
+        gt_curves = parse_curves(gt_curves)
+    if isinstance(pred_curves, str):
+        pred_curves = parse_curves(pred_curves)
+    zone = parse_zone(zone)
+    gw, pw = window_points(gt_curves, zone), window_points(pred_curves, zone)
+    wins = sorted(set(gw) | set(pw)) if pred_only_windows else sorted(gw)
+    rows = []
+    for w in wins:
+        r = score_window(gw.get(w, []), pw.get(w, []))
+        r["id"], r["window"] = wid, w
+        rows.append(r)
+    cols = ["id", "window"] + [c for c in (rows[0] if rows else {}) if c not in ("id", "window")]
+    return pd.DataFrame(rows, columns=cols if rows else ["id", "window", "score"])
+
+
+def _bw(args):
+    return breakdown_well(*args)
+
+
+def breakdown(solution, submission, procs=1, pred_only_windows=False):
+    """Per-window breakdown for every well. solution: id, curves, zone; submission: id, curves."""
+    sub = dict(zip(submission["id"], submission["curves"]))
+    jobs = [(c, sub.get(i, "[]"), z, i, pred_only_windows) for i, c, z in zip(solution["id"], solution["curves"], solution["zone"])]
+    if procs > 1:
+        import multiprocessing as mp
+        with mp.get_context("fork").Pool(procs) as pool:
+            parts = pool.map(_bw, jobs, chunksize=2)
+    else:
+        parts = [_bw(j) for j in jobs]
+    return pd.concat(parts, ignore_index=True)
+
+
+def summarize(win):
+    """One-line summary of a per-window breakdown: score (mean of well means) and error counts."""
+    well = win.groupby("id")["score"].mean()
+    s = {"score": float(well.mean()), "wells": int(well.size), "windows": int(len(win))}
+    for c in ("n_gt", "n_pred", "tp", "fn", "fp", "fn_found", "fn_lost", "fp_on_truth", "fp_off_truth",
+              "split", "merge", "weak_tp"):
+        s[c] = int(win[c].sum())
+    s["mean_recall_px"] = float(win["mean_recall_px"].mean())
+    s["mean_precision_px"] = float(win["mean_precision_px"].mean())
+    return s
