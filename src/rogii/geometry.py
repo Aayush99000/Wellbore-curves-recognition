@@ -17,6 +17,22 @@ def resample_piece(p, step=1.0):
     return np.column_stack([np.interp(t, s, p[:, 0]), np.interp(t, s, p[:, 1])])
 
 
+def densify_piece(p, max_step=8.0):
+    """Keep the original vertices and add points only on segments longer than `max_step`.
+    Much lighter than `resample_piece` for long, wiggly curves (millions of px)."""
+    p = np.asarray(p, float)
+    if len(p) < 2:
+        return p.copy()
+    d = np.hypot(*np.diff(p, axis=0).T)
+    n = np.maximum(1, np.ceil(d / max_step).astype(int))
+    if (n == 1).all():
+        return p.copy()
+    seg = np.repeat(np.arange(len(d)), n)
+    t = (np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)) / np.repeat(n, n)
+    pts = p[seg] + t[:, None] * (p[seg + 1] - p[seg])
+    return np.vstack([pts, p[-1:]])
+
+
 def resample_curve(pieces, step=1.0):
     """Resample every piece of a curve; returns a list of arrays (gaps stay gaps)."""
     return [resample_piece(p, step) for p in pieces]

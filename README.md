@@ -23,7 +23,7 @@ outputs/     predictions, checkpoints, submissions (git-ignored)
 
 | Notebook | What it does | Where to run |
 |---|---|---|
-| [01_eda.ipynb](notebooks/01_eda.ipynb) | File sizes, per-well annotation stats by batch, train vs test sizes, well/window visualisations, curve colour and dash style, metric sanity checks on batch 12 | Kaggle (CPU, Internet on) with both datasets attached |
+| [01_eda.ipynb](notebooks/01_eda.ipynb) | File sizes, per-well annotation stats by batch, train vs test sizes, well/window visualisations, curve colour and dash style | Kaggle (CPU, Internet on) with both datasets attached |
 | [02_metric_checks.ipynb](notebooks/02_metric_checks.ipynb) | Damages the batch-12 ground truth on purpose (cuts, gaps, shifts, merges, drops) and scores it, to learn what the metric punishes | Kaggle (CPU, Internet on), ~15 min |
 
 Notebooks import from `src/rogii/`. On Kaggle they `git clone` this repo; elsewhere set `ROGII_INPUT` to the data folder and run from `notebooks/`.
