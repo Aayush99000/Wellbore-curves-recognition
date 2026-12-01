@@ -1,7 +1,8 @@
 """A transparent re-implementation of Curve-PQ that also says *why* a window lost points.
 
 The official metric.py ships as a compiled blob, so this follows its description:
-curves are resampled every 1 px, clipped to the zone and cut into 1600-row windows; in each window a
+curves are resampled every 1 px, clipped to the zone and cut into 1600-row windows; every continuous piece
+with < 50 points in a window is dropped, and in each window a
 curve counts if it keeps >= 50 points; for every (truth, prediction) pair
     precision = share of the prediction's points within TAU px of the truth curve,
     recall    = share of the truth curve's points within TAU px of the prediction,
@@ -34,7 +35,7 @@ PART = 0.2          # "covers a meaningful part" for split / merge
 FOUND = 0.5         # "mostly covered" for fn_found / fp_on_truth
 
 
-RULE = "curve"      # how MIN_LEN is applied; notebook 03 checks which one matches metric.py
+RULE = "piece"      # how MIN_LEN is applied; "piece" matches metric.py to ~1e-4 (notebook 03)
 RULES = ("curve", "piece", "piece_raw")
 
 
