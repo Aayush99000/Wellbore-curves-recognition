@@ -10,7 +10,7 @@ import zipfile
 import numpy as np
 import pandas as pd
 
-from .data import curves_to_json, parse_curves
+from .data import WINDOW, curves_to_json, parse_curves
 from .geometry import piece_length, split_long_curves
 
 MAX_COORD = 1e6
@@ -24,13 +24,44 @@ def curve_length(pieces):
     return sum(piece_length(p) for p in pieces)
 
 
-def sanitize_curves(curves, min_len=MIN_LEN, max_curves=MAX_CURVES, max_points=MAX_POINTS):
+def curve_windows(pieces, window=WINDOW):
+    """Set of metric windows (rows // window) that a curve's pieces touch."""
+    out = set()
+    for p in pieces:
+        y = np.asarray(p, float)[:, 1]
+        out.update(range(int(np.floor(y.min() / window)), int(np.floor(y.max() / window)) + 1))
+    return out
+
+
+def pack_curves(curves, window=WINDOW):
+    """Join curves that share no metric window into one submitted curve (pieces separated by null).
+
+    The metric scores every window on its own and splits a curve at nulls, so in each window a packed
+    curve is exactly the one original curve that lies there: the score does not change, but a well with
+    hundreds of short curves fits under MAX_CURVES without dropping any. Longest curves are placed first;
+    the pieces of a packed curve are ordered by their first row. Run `split_long_curves` afterwards.
+    """
+    items = sorted(((curve_length(c), curve_windows(c, window), c) for c in curves), key=lambda t: -t[0])
+    bins = []                                   # [windows used, pieces]
+    for _, wins, c in items:
+        for b in bins:
+            if not (b[0] & wins):
+                b[0] |= wins
+                b[1].extend(c)
+                break
+        else:
+            bins.append([set(wins), list(c)])
+    return [sorted(b[1], key=lambda p: float(np.asarray(p)[0, 1])) for b in bins]
+
+
+def sanitize_curves(curves, min_len=MIN_LEN, max_curves=MAX_CURVES, max_points=MAX_POINTS, pack=False):
     """Make one well's curves (lists of (k, 2) pieces) safe to submit.
 
     - drops non-finite points and clips coordinates to [0, MAX_COORD)
     - rounds to whole pixels and removes repeated vertices (smaller files, same score)
     - drops curves shorter than `min_len` px (the metric ignores them anyway)
     - splits curves longer than the per-curve limit
+    - `pack=True`: joins curves that share no metric window (see `pack_curves`), so nothing is dropped
     - keeps the `max_curves` longest curves
     - if the well still has too many vertices, simplifies the longest pieces until it fits
     """
@@ -50,6 +81,8 @@ def sanitize_curves(curves, min_len=MIN_LEN, max_curves=MAX_CURVES, max_points=M
             clean.append(out)
     clean = split_long_curves(clean)
     clean = [c for c in clean if curve_length(c) >= min_len]
+    if pack and len(clean) > 1:
+        clean = split_long_curves(pack_curves(clean))
     clean.sort(key=lambda c: -curve_length(c))
     clean = clean[:max_curves]
     n = sum(len(p) for c in clean for p in c)
@@ -95,9 +128,9 @@ def check_curves_json(s):
     return problems
 
 
-def to_json(curves, sanitize=True):
+def to_json(curves, sanitize=True, pack=False):
     """Curves (lists of pieces) -> submission JSON for one well."""
-    return curves_to_json(sanitize_curves(curves) if sanitize else curves, as_int=True)
+    return curves_to_json(sanitize_curves(curves, pack=pack) if sanitize else curves, as_int=True)
 
 
 def check_submission(sub, ids=None):
