@@ -2,7 +2,8 @@
 
 The GPUs run in threads of the main process (one per GPU); the tracker runs in a process pool that must be
 created *before* CUDA is touched (a CUDA context does not survive a fork). Probability maps go from the
-GPU threads to the workers through .npy files in a scratch folder.
+GPU threads to the workers through .npz files in a scratch folder (with an embedding head also the sparse
+per-pixel embeddings of the mask pixels).
 """
 import json
 import os
@@ -16,30 +17,46 @@ from . import submit as S
 from . import track as T
 
 
-def post(args):
-    """Worker: probability file -> JSON curves for one well."""
-    path, prob_path, threshold, track_kw = args
+def trace_npz(args):
+    """Worker: (image path, .npz from the GPU part, threshold, tracker kwargs[, use embeddings]) -> (JSON, error).
+    Keeps the .npz, so several tracker settings can reuse one prediction."""
+    path, prob_path, threshold, track_kw = args[:4]
+    use_emb = args[4] if len(args) > 4 else True
     try:
-        prob = np.load(prob_path)
-        os.remove(prob_path)
+        z = np.load(prob_path)
+        emb = (z["ey"], z["ex"], z["ev"]) if use_emb and "ev" in z.files else None
         image = D.load_image(path)
-        cs = T.track_curves(prob >= int(round(threshold * 255)), image, **(track_kw or {}))
+        cs = T.track_curves(z["prob"] >= int(round(threshold * 255)), image, emb=emb, **(track_kw or {}))
         return S.to_json(cs), ""
     except Exception as e:  # noqa: BLE001  (one bad well must not stop the submission)
         return "[]", repr(e)[:200]
 
 
+def post(args):
+    """Worker: probability file -> JSON curves for one well (the file is removed afterwards)."""
+    out = trace_npz(args)
+    try:
+        os.remove(args[1])
+    except OSError:
+        pass
+    return out
+
+
 def run_wells(paths, nets, devices, pool, threshold, scratch="/tmp/prob", track_kw=None, log_every=50):
     """{path: (json, error)} for every image path. `nets[k]` lives on `devices[k]`."""
-    from .model import predict_well
+    from .model import n_emb, predict_well
     os.makedirs(scratch, exist_ok=True)
+    use_emb = n_emb(nets[0]) > 0
     threads = [ThreadPoolExecutor(1) for _ in devices]
 
     def gpu_job(path, k):
         image = D.load_image(path)
-        prob = predict_well(nets[k], image, devices[k])
-        out = os.path.join(scratch, os.path.basename(path)[:-4] + ".npy")
-        np.save(out, prob)
+        out = os.path.join(scratch, os.path.basename(path)[:-4] + ".npz")
+        if use_emb:     # embeddings only where the tracker will look: the mask pixels
+            prob, (ey, ex, ev) = predict_well(nets[k], image, devices[k], emb_thr=(int(round(threshold * 255)) - 0.5) / 255.0)
+            np.savez(out, prob=prob, ey=ey, ex=ex, ev=ev)
+        else:
+            np.savez(out, prob=predict_well(nets[k], image, devices[k]))
         return out
 
     results, waiting, t0 = {}, [], time.time()
