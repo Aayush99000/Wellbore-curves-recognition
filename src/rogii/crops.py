@@ -142,12 +142,15 @@ class ShardWriter:
         return pd.DataFrame(self.rows)
 
 
-def read_shard(path):
-    """{key: {"img", "inst", "valid"} arrays} for one shard (loads it whole)."""
+def read_shard(path, limit=None):
+    """{key: {"img", "inst", "valid"} arrays} for the first `limit` crops of a shard (all if None;
+    a whole shard decoded is tens of GB, so pass a limit to look at a few)."""
     out = {}
     with tarfile.open(path) as tar:
-        for m in tar.getmembers():
+        for m in tar:
             key, suffix = m.name.rsplit(".", 2)[0], m.name.rsplit(".", 2)[1]
+            if limit and key not in out and len(out) >= limit:
+                break
             data = tar.extractfile(m).read()
             out.setdefault(key, {})[suffix] = unpng(data, color=(suffix == "img"))
     return out
