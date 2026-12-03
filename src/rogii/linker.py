@@ -120,3 +120,25 @@ def trace_well(args):
     except Exception as e:  # noqa: BLE001
         print("trace failed", img_path, repr(e)[:200], flush=True)
         return "[]"
+
+
+def track_stats(args):
+    """Pool worker for pruning studies: (image path, .npz with "prob", thresholds, tracker kwargs, use linker)
+    -> {threshold: (curves, piece stats)} with the curve cap lifted, as `rogii.prune.track_stats`."""
+    from threadpoolctl import threadpool_limits
+    from . import prune as P
+    path, npz, thresholds, kw, use = args
+    try:
+        prob = np.load(npz)["prob"]
+        image = D.load_image(path)
+        out = {}
+        with threadpool_limits(1):
+            for t in thresholds:
+                cs = T.track_curves(prob >= int(round(t * 255)), image, linker=_GLOBAL["linker"] if use else None,
+                                    **{**(kw or {}), "max_curves": 10 ** 6})
+                cs = [[np.asarray(q, np.float32) for q in c] for c in cs]
+                out[t] = (cs, P.piece_stats(cs, prob))
+        return out
+    except Exception as e:  # noqa: BLE001
+        print("track_stats failed", path, repr(e)[:200], flush=True)
+        return {}

@@ -29,9 +29,15 @@ def trace_npz(args):
         image = D.load_image(path)
         kw = dict(track_kw or {})
         policy = kw.pop("prune", None)
+        linker = None
+        if kw.pop("use_linker", False):         # learned linker set by rogii.linker.set_global before the fork
+            from . import linker as L
+            linker = L._GLOBAL["linker"]
         if policy is not None:                  # trace without the cap, drop weak pieces / curves, then cap
             kw["max_curves"] = 10 ** 6
-        cs = T.track_curves(z["prob"] >= int(round(threshold * 255)), image, emb=emb, **kw)
+        from threadpoolctl import threadpool_limits
+        with threadpool_limits(1):
+            cs = T.track_curves(z["prob"] >= int(round(threshold * 255)), image, emb=emb, linker=linker, **kw)
         if policy is not None:
             cs = P.apply(cs, P.piece_stats(cs, z["prob"]), policy)
         return S.to_json(cs), ""
