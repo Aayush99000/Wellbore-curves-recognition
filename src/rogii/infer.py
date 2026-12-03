@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from . import data as D
+from . import prune as P
 from . import submit as S
 from . import track as T
 
@@ -26,7 +27,13 @@ def trace_npz(args):
         z = np.load(prob_path)
         emb = (z["ey"], z["ex"], z["ev"]) if use_emb and "ev" in z.files else None
         image = D.load_image(path)
-        cs = T.track_curves(z["prob"] >= int(round(threshold * 255)), image, emb=emb, **(track_kw or {}))
+        kw = dict(track_kw or {})
+        policy = kw.pop("prune", None)
+        if policy is not None:                  # trace without the cap, drop weak pieces / curves, then cap
+            kw["max_curves"] = 10 ** 6
+        cs = T.track_curves(z["prob"] >= int(round(threshold * 255)), image, emb=emb, **kw)
+        if policy is not None:
+            cs = P.apply(cs, P.piece_stats(cs, z["prob"]), policy)
         return S.to_json(cs), ""
     except Exception as e:  # noqa: BLE001  (one bad well must not stop the submission)
         return "[]", repr(e)[:200]
