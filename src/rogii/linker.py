@@ -110,9 +110,12 @@ def trace_well(args):
     """(image path, mask path or None, prob .npz or None, threshold, tracker kwargs, use linker) -> JSON."""
     img_path, mask_path, npz, thr, kw, use = args
     try:
+        from threadpoolctl import threadpool_limits
         image = D.load_image(img_path)
         mask = D.load_mask(mask_path) > 0 if mask_path else np.load(npz)["prob"] >= int(round(thr * 255))
-        cs = T.track_curves(mask, image, linker=_GLOBAL["linker"] if use else None, **(kw or {}))
+        # thousands of tiny predict calls: one thread each (OpenMP thread pools in forked workers thrash)
+        with threadpool_limits(1):
+            cs = T.track_curves(mask, image, linker=_GLOBAL["linker"] if use else None, **(kw or {}))
         return S_.to_json(cs)
     except Exception as e:  # noqa: BLE001
         print("trace failed", img_path, repr(e)[:200], flush=True)

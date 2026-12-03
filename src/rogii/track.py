@@ -265,7 +265,7 @@ def track_runs(y, x0, x1, image=None, return_info=False, emb=None, linker=None, 
                                  S.x_top[Tt]])
             if collect is not None:
                 collect["J"].append((O, Tt, F))
-            if linker is not None:
+            if linker is not None and n * m > 1:      # a single candidate pair needs no score
                 C = -np.log(np.clip(linker.junction(F).reshape(n, m), 1e-4, 1.0))
         if n > m:      # merge: established curves get the outgoing segments first
             young = np.array([own_len[c] < p["share_min_len"] for c, _ in cin])
