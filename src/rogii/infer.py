@@ -18,13 +18,36 @@ from . import submit as S
 from . import track as T
 
 
+def save_compact(path, prob, lo=26):
+    """Probability map (H, W) uint8 -> compressed .npz with only the pixels >= `lo` (default 0.1): a packed
+    bitmask plus their values. A few MB per well instead of ~100 MB; `load_prob` restores the map (pixels
+    below `lo` become 0, which leaves masks at any threshold >= lo and the support along curves unchanged
+    in practice)."""
+    keep = prob >= lo
+    np.savez_compressed(path, shape=np.array(prob.shape, np.int64), bits=np.packbits(keep.ravel()),
+                        vals=prob[keep])
+
+
+def load_prob(path):
+    """uint8 (H, W) probability from a .npz written by `save_compact` or holding a full "prob" array.
+    Returns (prob, z) where z is the opened npz (for embeddings, if any)."""
+    z = np.load(path)
+    if "prob" in z.files:
+        return z["prob"], z
+    H, W = (int(v) for v in z["shape"])
+    keep = np.unpackbits(z["bits"], count=H * W).astype(bool).reshape(H, W)
+    prob = np.zeros((H, W), np.uint8)
+    prob[keep] = z["vals"]
+    return prob, z
+
+
 def trace_npz(args):
     """Worker: (image path, .npz from the GPU part, threshold, tracker kwargs[, use embeddings]) -> (JSON, error).
     Keeps the .npz, so several tracker settings can reuse one prediction."""
     path, prob_path, threshold, track_kw = args[:4]
     use_emb = args[4] if len(args) > 4 else True
     try:
-        z = np.load(prob_path)
+        prob, z = load_prob(prob_path)
         emb = (z["ey"], z["ex"], z["ev"]) if use_emb and "ev" in z.files else None
         image = D.load_image(path)
         kw = dict(track_kw or {})
@@ -37,9 +60,9 @@ def trace_npz(args):
             kw["max_curves"] = 10 ** 6
         from threadpoolctl import threadpool_limits
         with threadpool_limits(1):
-            cs = T.track_curves(z["prob"] >= int(round(threshold * 255)), image, emb=emb, linker=linker, **kw)
+            cs = T.track_curves(prob >= int(round(threshold * 255)), image, emb=emb, linker=linker, **kw)
         if policy is not None:
-            cs = P.apply(cs, P.piece_stats(cs, z["prob"]), policy)
+            cs = P.apply(cs, P.piece_stats(cs, prob), policy)
         return S.to_json(cs), ""
     except Exception as e:  # noqa: BLE001  (one bad well must not stop the submission)
         return "[]", repr(e)[:200]
