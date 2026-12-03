@@ -1,0 +1,119 @@
+"""Learned linking: replace the tracker's hand-set junction and gap costs by learned probabilities.
+
+The tracker is a multi-object tracker in disguise (rows = time, segments = tracklets, junctions =
+occlusions). At every junction it weighs (incoming curve, outgoing segment) pairs, and at every gap
+(curve end, curve start further down) pairs. `track_curves(..., collect={})` records those candidates with
+their features (`track.JUNCTION_FEATURES`, `track.GAP_FEATURES`); here every segment gets the annotated
+curve it lies on, so every candidate gets a label (same curve or not), and two gradient-boosted classifiers
+learn P(same curve). `track_curves(..., linker=Linker)` then uses -log P as the matching cost.
+
+- `segment_labels(S, inst)`: annotated curve id per segment (0 = none, -1 = ambiguous);
+- `collect_well(args)`: pool worker -> labelled junction / gap feature rows of one well;
+- `Linker`: the two classifiers; `fit(XJ, yJ, XG, yG)`, `junction(F)`, `gap(F)`;
+- `trace_well(args)`: pool worker -> JSON curves of one well, with the global linker (`set_global`).
+"""
+import numpy as np
+
+from . import data as D
+from . import submit as S_
+from . import track as T
+
+_GLOBAL = {"linker": None}
+
+
+def instance_map(curves, H, W, thickness=5):
+    """uint8 (H, W): annotated curve index + 1 drawn `thickness` px wide (last drawn wins where they overlap)."""
+    from .crops import draw_instances
+    return draw_instances(curves, 0, 0, H, W, thickness=thickness, margin=0)
+
+
+def segment_labels(S, inst, min_share=0.7):
+    """Per segment: the annotated curve id most of its run centres fall on; 0 if none, -1 if no id has
+    at least `min_share` of the labelled centres (segment on two curves at once)."""
+    idx = S.order
+    xc = ((S.x0[idx] + S.x1[idx]) // 2).astype(np.int64)
+    ids = inst[S.y[idx], np.clip(xc, 0, inst.shape[1] - 1)].astype(np.int64)
+    seg = np.repeat(np.arange(S.n), S.len)
+    lab = np.zeros(S.n, np.int64)
+    m = ids > 0
+    if not m.any():
+        return lab
+    key = seg[m] * 1024 + ids[m]
+    u, c = np.unique(key, return_counts=True)
+    us, ui = u // 1024, u % 1024
+    tot = np.bincount(us, weights=c, minlength=S.n)
+    best = np.zeros(S.n); arg = np.zeros(S.n, np.int64)
+    for s_, i_, c_ in zip(us, ui, c):
+        if c_ > best[s_]:
+            best[s_], arg[s_] = c_, i_
+    has = tot > 0
+    lab[has] = np.where(best[has] >= min_share * tot[has], arg[has], -1)
+    return lab
+
+
+def collect_well(args):
+    """(image path, mask path, curves JSON, tracker kwargs) -> (XJ, yJ, XG, yG) on the true mask."""
+    img_path, mask_path, curves_json, kw = args
+    try:
+        mask = D.load_mask(mask_path) > 0
+        image = D.load_image(img_path)
+        col = {}
+        T.track_curves(mask, image, collect=col, **(kw or {}))
+        lab = segment_labels(col["S"], instance_map(D.parse_curves(curves_json), *mask.shape))
+        out = []
+        for key in ("J", "G"):
+            rows = col[key]
+            if not rows:
+                out += [np.zeros((0, len(T.JUNCTION_FEATURES if key == "J" else T.GAP_FEATURES))), np.zeros(0, np.int8)]
+                continue
+            a = np.concatenate([r[0] for r in rows]); b = np.concatenate([r[1] for r in rows])
+            X = np.concatenate([r[2] for r in rows])
+            la, lb = lab[a], lab[b]
+            ok = (la > 0) & (lb > 0)
+            out += [X[ok].astype(np.float32), (la[ok] == lb[ok]).astype(np.int8)]
+        return tuple(out)
+    except Exception as e:  # noqa: BLE001
+        print("collect failed", img_path, repr(e)[:200], flush=True)
+        return None
+
+
+class Linker:
+    """P(same curve) for junction and gap candidates (two HistGradientBoosting classifiers)."""
+
+    def __init__(self, **params):
+        self.params = {"max_iter": 300, "learning_rate": 0.1, "max_leaf_nodes": 63, "l2_regularization": 1.0, **params}
+        self.mj = self.mg = None
+
+    def fit(self, XJ, yJ, XG, yG):
+        from sklearn.ensemble import HistGradientBoostingClassifier
+        self.mj = HistGradientBoostingClassifier(**self.params).fit(XJ, yJ) if len(np.unique(yJ)) > 1 else None
+        self.mg = HistGradientBoostingClassifier(**self.params).fit(XG, yG) if len(np.unique(yG)) > 1 else None
+        return self
+
+    def junction(self, F):
+        if self.mj is None:
+            return np.full(len(F), 0.5)
+        return self.mj.predict_proba(np.asarray(F, np.float32))[:, 1]
+
+    def gap(self, F):
+        if self.mg is None:
+            return np.full(len(F), 0.5)
+        return self.mg.predict_proba(np.asarray(F, np.float32))[:, 1]
+
+
+def set_global(linker):
+    """Make `linker` visible to `trace_well` workers forked afterwards."""
+    _GLOBAL["linker"] = linker
+
+
+def trace_well(args):
+    """(image path, mask path or None, prob .npz or None, threshold, tracker kwargs, use linker) -> JSON."""
+    img_path, mask_path, npz, thr, kw, use = args
+    try:
+        image = D.load_image(img_path)
+        mask = D.load_mask(mask_path) > 0 if mask_path else np.load(npz)["prob"] >= int(round(thr * 255))
+        cs = T.track_curves(mask, image, linker=_GLOBAL["linker"] if use else None, **(kw or {}))
+        return S_.to_json(cs)
+    except Exception as e:  # noqa: BLE001
+        print("trace failed", img_path, repr(e)[:200], flush=True)
+        return "[]"
