@@ -12,6 +12,8 @@ learn P(same curve). `track_curves(..., linker=Linker)` then uses -log P as the 
 - `Linker`: the two classifiers; `fit(XJ, yJ, XG, yG)`, `junction(F)`, `gap(F)`;
 - `trace_well(args)`: pool worker -> JSON curves of one well, with the global linker (`set_global`).
 """
+import os
+
 import numpy as np
 
 from . import data as D
@@ -51,6 +53,30 @@ def segment_labels(S, inst, min_share=0.7):
     return lab
 
 
+def _rows(col, lab, spurious=None):
+    """Labelled feature rows from a tracker `collect` dict. lab: per-segment curve id (>0), 0 none, -1 ambiguous.
+    spurious: per-segment bool, True for unlabelled segments inside the zone (false detections): a pair of a
+    labelled and a spurious segment is a negative (do not join a real curve into junk)."""
+    out = []
+    for key in ("J", "G"):
+        rows = col[key]
+        nf = len(T.JUNCTION_FEATURES if key == "J" else T.GAP_FEATURES)
+        if not rows:
+            out += [np.zeros((0, nf), np.float32), np.zeros(0, np.int8)]
+            continue
+        a = np.concatenate([r[0] for r in rows]); b = np.concatenate([r[1] for r in rows])
+        X = np.concatenate([r[2] for r in rows])
+        la, lb = lab[a], lab[b]
+        ok = (la > 0) & (lb > 0)
+        y = la == lb
+        if spurious is not None:
+            neg = ((la > 0) & spurious[b]) | (spurious[a] & (lb > 0))
+            ok |= neg
+            y = np.where(neg, False, y)
+        out += [X[ok].astype(np.float32), y[ok].astype(np.int8)]
+    return tuple(out)
+
+
 def collect_well(args):
     """(image path, mask path, curves JSON, tracker kwargs) -> (XJ, yJ, XG, yG) on the true mask."""
     img_path, mask_path, curves_json, kw = args
@@ -60,20 +86,42 @@ def collect_well(args):
         col = {}
         T.track_curves(mask, image, collect=col, **(kw or {}))
         lab = segment_labels(col["S"], instance_map(D.parse_curves(curves_json), *mask.shape))
-        out = []
-        for key in ("J", "G"):
-            rows = col[key]
-            if not rows:
-                out += [np.zeros((0, len(T.JUNCTION_FEATURES if key == "J" else T.GAP_FEATURES))), np.zeros(0, np.int8)]
-                continue
-            a = np.concatenate([r[0] for r in rows]); b = np.concatenate([r[1] for r in rows])
-            X = np.concatenate([r[2] for r in rows])
-            la, lb = lab[a], lab[b]
-            ok = (la > 0) & (lb > 0)
-            out += [X[ok].astype(np.float32), (la[ok] == lb[ok]).astype(np.int8)]
-        return tuple(out)
+        return _rows(col, lab)
     except Exception as e:  # noqa: BLE001
         print("collect failed", img_path, repr(e)[:200], flush=True)
+        return None
+
+
+def segments_in_zone(S, zone):
+    """Per segment: True if most of its run centres lie inside the evaluation zone."""
+    from .geometry import in_zone
+    idx = S.order
+    pts = np.column_stack([(S.x0[idx] + S.x1[idx]) / 2.0, S.y[idx]])
+    inside = in_zone(pts, zone).astype(float)
+    seg = np.repeat(np.arange(S.n), S.len)
+    return np.bincount(seg, weights=inside, minlength=S.n) > 0.5 * S.len
+
+
+def collect_pred_well(args):
+    """(image path, .npz with "prob", curves JSON, zone JSON, threshold, tracker kwargs, delete npz) ->
+    (XJ, yJ, XG, yG) on the PREDICTED mask: segments on an annotated curve get its id, unlabelled segments
+    inside the zone are false detections (negatives), segments outside the zone are ignored."""
+    img_path, npz, curves_json, zone_json, thr, kw, delete = args
+    try:
+        from threadpoolctl import threadpool_limits
+        prob = np.load(npz)["prob"]
+        if delete:
+            os.remove(npz)
+        image = D.load_image(img_path)
+        col = {}
+        with threadpool_limits(1):
+            T.track_curves(prob >= int(round(thr * 255)), image, collect=col, **(kw or {}))
+        S = col["S"]
+        lab = segment_labels(S, instance_map(D.parse_curves(curves_json), *prob.shape))
+        spurious = (lab == 0) & segments_in_zone(S, D.parse_zone(zone_json))
+        return _rows(col, lab, spurious)
+    except Exception as e:  # noqa: BLE001
+        print("collect_pred failed", img_path, repr(e)[:200], flush=True)
         return None
 
 
@@ -101,6 +149,16 @@ class Linker:
         return self.mg.predict_proba(np.asarray(F, np.float32))[:, 1]
 
 
+def _resolve(use):
+    """use: False / True (the global linker) / a path to a pickled Linker (loaded once per process)."""
+    if isinstance(use, str):
+        if _GLOBAL.get("path") != use:
+            import pickle
+            _GLOBAL["file_linker"] = pickle.load(open(use, "rb")); _GLOBAL["path"] = use
+        return _GLOBAL["file_linker"]
+    return _GLOBAL["linker"] if use else None
+
+
 def set_global(linker):
     """Make `linker` visible to `trace_well` workers forked afterwards."""
     _GLOBAL["linker"] = linker
@@ -115,7 +173,7 @@ def trace_well(args):
         mask = D.load_mask(mask_path) > 0 if mask_path else np.load(npz)["prob"] >= int(round(thr * 255))
         # thousands of tiny predict calls: one thread each (OpenMP thread pools in forked workers thrash)
         with threadpool_limits(1):
-            cs = T.track_curves(mask, image, linker=_GLOBAL["linker"] if use else None, **(kw or {}))
+            cs = T.track_curves(mask, image, linker=_resolve(use), **(kw or {}))
         return S_.to_json(cs)
     except Exception as e:  # noqa: BLE001
         print("trace failed", img_path, repr(e)[:200], flush=True)
@@ -134,7 +192,7 @@ def track_stats(args):
         out = {}
         with threadpool_limits(1):
             for t in thresholds:
-                cs = T.track_curves(prob >= int(round(t * 255)), image, linker=_GLOBAL["linker"] if use else None,
+                cs = T.track_curves(prob >= int(round(t * 255)), image, linker=_resolve(use),
                                     **{**(kw or {}), "max_curves": 10 ** 6})
                 cs = [[np.asarray(q, np.float32) for q in c] for c in cs]
                 out[t] = (cs, P.piece_stats(cs, prob))
