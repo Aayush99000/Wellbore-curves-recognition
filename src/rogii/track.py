@@ -176,7 +176,7 @@ GAP_FEATURES_V1 = ["gap", "dx", "dx_rel", "col", "slope_end", "slope_start", "sl
 GAP_FEATURES = GAP_FEATURES_V1 + ["dx_signed", "same_window", "n_cand_rev", "dx_minus_min_rev",
                                   "log_len_start_curve", "wid_end", "wid_start", "sup_end", "sup_start",
                                   "br_mean", "br_min", "br_frac10", "br_frac50", "br_mask", "br_ink"]
-BRIDGE_SAMPLES, BRIDGE_HALF, INK_COL = 32, 3, 60.0
+BRIDGE_SAMPLES, BRIDGE_HALF, INK_COL, BRIDGE_CHUNK = 32, 3, 60, 4096
 
 
 def track_curves(mask, image=None, return_info=False, emb=None, linker=None, collect=None, prob=None, **kw):
@@ -222,25 +222,29 @@ def _gap_features(S, gid, cc, ee, last, sg, sc, gap, dx, sdx, lim, cd, own_len, 
     t = (np.arange(BRIDGE_SAMPLES) + 0.5) / BRIDGE_SAMPLES
     H = mask.shape[0] if mask is not None else (prob.shape[0] if prob is not None else None)
     W = mask.shape[1] if mask is not None else (prob.shape[1] if prob is not None else None)
+    br = np.full((m, 6), -1.0)
     if H is None:
-        return np.column_stack(F + [np.full(m, -1.0)] * 6)
-    ry = np.clip(np.rint(by[:, None] + t * gap[:, None]).astype(int), 0, H - 1)                  # (m, T)
-    rx = xa[:, None] + t * (xb - xa)[:, None]
+        return np.column_stack(F + [br])
     ox = np.arange(-BRIDGE_HALF, BRIDGE_HALF + 1)
-    px = np.clip(np.rint(rx[:, :, None] + ox).astype(int), 0, W - 1)                             # (m, T, 7)
-    py = np.broadcast_to(ry[:, :, None], px.shape)
-    if prob is not None:
-        v = prob[py, px].max(2).astype(float) / 255.0
-        F += [v.mean(1), v.min(1), (v >= 0.1).mean(1), (v >= 0.5).mean(1)]
-    else:
-        F += [np.full(m, -1.0)] * 4
-    F.append(mask[py, px].any(2).mean(1) if mask is not None else np.full(m, -1.0))
-    if image is not None:
-        d = np.linalg.norm(image[py, px].astype(np.float32) - S.col[ee][:, None, None, :].astype(np.float32), axis=3)
-        F.append((d.min(2) <= INK_COL).mean(1))
-    else:
-        F.append(np.full(m, -1.0))
-    return np.column_stack(F)
+    col = np.rint(S.col).astype(np.int32)
+    for a in range(0, m, BRIDGE_CHUNK):          # bounded memory: crowded wells have 10^5-10^6 candidates
+        s = slice(a, a + BRIDGE_CHUNK)
+        ry = np.clip(np.rint(by[s, None] + t * gap[s, None]).astype(np.int64), 0, H - 1)          # (k, T)
+        rx = xa[s, None] + t * (xb[s] - xa[s])[:, None]
+        px = np.clip(np.rint(rx[:, :, None] + ox).astype(np.int64), 0, W - 1)                     # (k, T, 7)
+        py = np.broadcast_to(ry[:, :, None], px.shape)
+        if prob is not None:
+            v = prob[py, px].max(2)
+            br[s, 0] = v.mean(1) / 255.0
+            br[s, 1] = v.min(1) / 255.0
+            br[s, 2] = (v >= 26).mean(1)
+            br[s, 3] = (v >= 128).mean(1)
+        if mask is not None:
+            br[s, 4] = mask[py, px].any(2).mean(1)
+        if image is not None:
+            d2 = ((image[py, px].astype(np.int32) - col[ee[s]][:, None, None, :]) ** 2).sum(3)
+            br[s, 5] = (d2.min(2) <= INK_COL ** 2).mean(1)
+    return np.column_stack(F + [br])
 
 
 def track_runs(y, x0, x1, image=None, return_info=False, emb=None, linker=None, collect=None, mask=None,
