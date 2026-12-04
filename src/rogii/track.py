@@ -232,8 +232,12 @@ def _seg_extra(S, prob, image, K, slope_max):
     has = kl >= 5
     e["x_top_l"] = mean(first, first + k1)
     e["x_bot_l"] = mean(last + 1 - k1, last + 1)
-    e["sl_top_l"] = np.clip(np.where(has, (mean(first + k1, first + 2 * k1) - e["x_top_l"]) / k1, 0.0), -slope_max, slope_max)
-    e["sl_bot_l"] = np.clip(np.where(has, (e["x_bot_l"] - mean(last + 1 - 2 * k1, last + 1 - k1)) / k1, 0.0), -slope_max, slope_max)
+    # windows clipped to the segment's own runs (short segments would reach past the end of the run arrays;
+    # their slope is 0 anyway: `has` needs >= 10 rows, where 2 * k1 <= len)
+    hi = np.minimum(first + 2 * k1, last + 1)
+    lo = np.maximum(last + 1 - 2 * k1, first)
+    e["sl_top_l"] = np.clip(np.where(has, (mean(np.minimum(first + k1, hi), hi) - e["x_top_l"]) / k1, 0.0), -slope_max, slope_max)
+    e["sl_bot_l"] = np.clip(np.where(has, (e["x_bot_l"] - mean(lo, np.maximum(last + 1 - k1, lo))) / k1, 0.0), -slope_max, slope_max)
     e["k_l"] = k1.astype(float)
     S.extra = e
     return e
