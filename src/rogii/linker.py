@@ -109,13 +109,14 @@ def collect_pred_well(args):
     img_path, npz, curves_json, zone_json, thr, kw, delete = args
     try:
         from threadpoolctl import threadpool_limits
-        prob = np.load(npz)["prob"]
+        from .infer import load_prob
+        prob = load_prob(npz)[0]
         if delete:
             os.remove(npz)
         image = D.load_image(img_path)
         col = {}
         with threadpool_limits(1):
-            T.track_curves(prob >= int(round(thr * 255)), image, collect=col, **(kw or {}))
+            T.track_curves(prob >= int(round(thr * 255)), image, collect=col, prob=prob, **(kw or {}))
         S = col["S"]
         lab = segment_labels(S, instance_map(D.parse_curves(curves_json), *prob.shape))
         spurious = (lab == 0) & segments_in_zone(S, D.parse_zone(zone_json))
@@ -138,15 +139,17 @@ class Linker:
         self.mg = HistGradientBoostingClassifier(**self.params).fit(XG, yG) if len(np.unique(yG)) > 1 else None
         return self
 
+    # feature lists only grow by appending (track.GAP_FEATURES_V1 -> GAP_FEATURES): a model uses the leading
+    # columns it was trained on, so older pickled linkers keep working with a newer tracker
     def junction(self, F):
         if self.mj is None:
             return np.full(len(F), 0.5)
-        return self.mj.predict_proba(np.asarray(F, np.float32))[:, 1]
+        return self.mj.predict_proba(np.asarray(F, np.float32)[:, :self.mj.n_features_in_])[:, 1]
 
     def gap(self, F):
         if self.mg is None:
             return np.full(len(F), 0.5)
-        return self.mg.predict_proba(np.asarray(F, np.float32))[:, 1]
+        return self.mg.predict_proba(np.asarray(F, np.float32)[:, :self.mg.n_features_in_])[:, 1]
 
 
 def _resolve(use):
@@ -169,11 +172,13 @@ def trace_well(args):
     img_path, mask_path, npz, thr, kw, use = args
     try:
         from threadpoolctl import threadpool_limits
+        from .infer import load_prob
         image = D.load_image(img_path)
-        mask = D.load_mask(mask_path) > 0 if mask_path else np.load(npz)["prob"] >= int(round(thr * 255))
+        prob = None if mask_path else load_prob(npz)[0]
+        mask = D.load_mask(mask_path) > 0 if mask_path else prob >= int(round(thr * 255))
         # thousands of tiny predict calls: one thread each (OpenMP thread pools in forked workers thrash)
         with threadpool_limits(1):
-            cs = T.track_curves(mask, image, linker=_resolve(use), **(kw or {}))
+            cs = T.track_curves(mask, image, linker=_resolve(use), prob=prob, **(kw or {}))
         return S_.to_json(cs)
     except Exception as e:  # noqa: BLE001
         print("trace failed", img_path, repr(e)[:200], flush=True)
@@ -187,12 +192,13 @@ def track_stats(args):
     from . import prune as P
     path, npz, thresholds, kw, use = args
     try:
-        prob = np.load(npz)["prob"]
+        from .infer import load_prob
+        prob = load_prob(npz)[0]
         image = D.load_image(path)
         out = {}
         with threadpool_limits(1):
             for t in thresholds:
-                cs = T.track_curves(prob >= int(round(t * 255)), image, linker=_resolve(use),
+                cs = T.track_curves(prob >= int(round(t * 255)), image, linker=_resolve(use), prob=prob,
                                     **{**(kw or {}), "max_curves": 10 ** 6})
                 cs = [[np.asarray(q, np.float32) for q in c] for c in cs]
                 out[t] = (cs, P.piece_stats(cs, prob))

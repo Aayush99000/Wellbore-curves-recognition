@@ -60,7 +60,7 @@ def trace_npz(args):
             kw["max_curves"] = 10 ** 6
         from threadpoolctl import threadpool_limits
         with threadpool_limits(1):
-            cs = T.track_curves(prob >= int(round(threshold * 255)), image, emb=emb, linker=linker, **kw)
+            cs = T.track_curves(prob >= int(round(threshold * 255)), image, emb=emb, linker=linker, prob=prob, **kw)
         if policy is not None:
             cs = P.apply(cs, P.piece_stats(cs, prob), policy)
         return S.to_json(cs), ""

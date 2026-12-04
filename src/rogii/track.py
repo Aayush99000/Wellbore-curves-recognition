@@ -168,20 +168,83 @@ class _Segs:
 
 JUNCTION_FEATURES = ["dx_abs", "dx", "dy", "slope_in", "slope_out", "slope_diff", "col", "log_len_in", "log_len_out",
                      "n_in", "n_out", "dx_minus_row_min", "dx_minus_col_min", "col_minus_row_min", "x_out"]
-GAP_FEATURES = ["gap", "dx", "dx_rel", "col", "slope_end", "slope_start", "slope_diff", "log_len_end",
-                "log_len_start", "n_cand", "dx_minus_min", "x_end"]
+GAP_FEATURES_V1 = ["gap", "dx", "dx_rel", "col", "slope_end", "slope_start", "slope_diff", "log_len_end",
+                   "log_len_start", "n_cand", "dx_minus_min", "x_end"]
+# v2 (appended, so a linker trained on the first 12 still works): competition for the start, curve-level
+# length, segment width / support, and what lies on the straight bridge from the end to the start
+# (probability map, mask, ink of the curve's colour). -1 where the input is missing (no prob / image).
+GAP_FEATURES = GAP_FEATURES_V1 + ["dx_signed", "same_window", "n_cand_rev", "dx_minus_min_rev",
+                                  "log_len_start_curve", "wid_end", "wid_start", "sup_end", "sup_start",
+                                  "br_mean", "br_min", "br_frac10", "br_frac50", "br_mask", "br_ink"]
+BRIDGE_SAMPLES, BRIDGE_HALF, INK_COL = 32, 3, 60.0
 
 
-def track_curves(mask, image=None, return_info=False, emb=None, linker=None, collect=None, **kw):
+def track_curves(mask, image=None, return_info=False, emb=None, linker=None, collect=None, prob=None, **kw):
     """Curves (lists of (k, 2) [x, y] pieces) from a boolean mask. `image` (H, W, 3) adds colour cues,
     `emb` = (rows, cols, values) per-pixel embeddings adds instance cues. `linker` (see `rogii.linker`)
     replaces the hand-set junction and gap costs by learned probabilities; `collect` (a dict) receives the
-    candidate decisions and their features, for training such a linker."""
+    candidate decisions and their features, for training such a linker. `prob` (H, W) uint8, the map the
+    mask was cut from, feeds the gap features (support, probability along the bridge)."""
     return track_runs(*mask_runs(mask), image=image, return_info=return_info, emb=emb, linker=linker,
-                      collect=collect, **kw)
+                      collect=collect, mask=mask, prob=prob, **kw)
 
 
-def track_runs(y, x0, x1, image=None, return_info=False, emb=None, linker=None, collect=None, **kw):
+def _gap_features(S, gid, cc, ee, last, sg, sc, gap, dx, sdx, lim, cd, own_len, mask, prob, image):
+    """Feature rows (GAP_FEATURES) of gap candidates: end curve cc (own segment ee, last segment last)
+    -> start segment sg of start curve sc. gid groups the rows by end curve (contiguous)."""
+    m = len(cc)
+    cnt = np.bincount(gid)
+    off = np.r_[0, np.cumsum(cnt)[:-1]]
+    dmin = np.minimum.reduceat(dx, off)[gid]
+    _, sinv, scnt = np.unique(sg, return_inverse=True, return_counts=True)
+    rmin = np.full(len(scnt), np.inf)
+    np.minimum.at(rmin, sinv, dx)
+    olen = np.asarray(own_len, float)
+    by = S.bot[last].astype(float)
+    ty = S.top[sg].astype(float)
+    F = [gap, dx, dx / lim, cd, S.slope_bot[ee], S.slope_top[sg], np.abs(S.slope_top[sg] - S.slope_bot[ee]),
+         np.log1p(olen[cc]), np.log1p(S.len[sg]), cnt[gid].astype(float), dx - dmin, S.x_bot[ee],
+         sdx, (by // 1600 == ty // 1600).astype(float), scnt[sinv].astype(float), dx - rmin[sinv],
+         np.log1p(olen[sc])]
+    idx = S.order
+    seg_of = np.repeat(np.arange(S.n), S.len)
+    wid = np.bincount(seg_of, weights=(S.x1[idx] - S.x0[idx] + 1).astype(float), minlength=S.n) / S.len
+    F += [wid[ee], wid[sg]]
+    if prob is not None:
+        xs = np.clip(np.rint((S.x0[idx] + S.x1[idx]) / 2.0).astype(int), 0, prob.shape[1] - 1)
+        sup = np.bincount(seg_of, weights=prob[S.y[idx], xs].astype(float), minlength=S.n) / S.len / 255.0
+        F += [sup[ee], sup[sg]]
+    else:
+        F += [np.full(m, -1.0)] * 2
+    # bridge: straight line from the centre of the end curve's last run to the centre of the start's first run
+    ia, ib = idx[S.last[last]], idx[S.first[sg]]
+    xa, xb = (S.x0[ia] + S.x1[ia]) / 2.0, (S.x0[ib] + S.x1[ib]) / 2.0
+    t = (np.arange(BRIDGE_SAMPLES) + 0.5) / BRIDGE_SAMPLES
+    H = mask.shape[0] if mask is not None else (prob.shape[0] if prob is not None else None)
+    W = mask.shape[1] if mask is not None else (prob.shape[1] if prob is not None else None)
+    if H is None:
+        return np.column_stack(F + [np.full(m, -1.0)] * 6)
+    ry = np.clip(np.rint(by[:, None] + t * gap[:, None]).astype(int), 0, H - 1)                  # (m, T)
+    rx = xa[:, None] + t * (xb - xa)[:, None]
+    ox = np.arange(-BRIDGE_HALF, BRIDGE_HALF + 1)
+    px = np.clip(np.rint(rx[:, :, None] + ox).astype(int), 0, W - 1)                             # (m, T, 7)
+    py = np.broadcast_to(ry[:, :, None], px.shape)
+    if prob is not None:
+        v = prob[py, px].max(2).astype(float) / 255.0
+        F += [v.mean(1), v.min(1), (v >= 0.1).mean(1), (v >= 0.5).mean(1)]
+    else:
+        F += [np.full(m, -1.0)] * 4
+    F.append(mask[py, px].any(2).mean(1) if mask is not None else np.full(m, -1.0))
+    if image is not None:
+        d = np.linalg.norm(image[py, px].astype(np.float32) - S.col[ee][:, None, None, :].astype(np.float32), axis=3)
+        F.append((d.min(2) <= INK_COL).mean(1))
+    else:
+        F.append(np.full(m, -1.0))
+    return np.column_stack(F)
+
+
+def track_runs(y, x0, x1, image=None, return_info=False, emb=None, linker=None, collect=None, mask=None,
+               prob=None, **kw):
     """`track_curves` on runs given directly: (y, x0, x1) int arrays sorted by y then x0, disjoint per row."""
     p = {**DEFAULTS, **kw}
     info = {"runs": int(len(y)), "segments": 0, "events": 0, "curves": 0, "gap_links": 0}
@@ -365,7 +428,7 @@ def track_runs(y, x0, x1, image=None, return_info=False, emb=None, linker=None, 
             st_seg = np.array([curves[c][0] for c in starts_])
             ty = S.top[st_seg].astype(float)
             ob = np.argsort(ty); tys = ty[ob]
-            cand = []
+            cand, R = [], []
             for c in ends_:
                 e = own[c] if len(seg_curves[curves[c][-1]]) > 1 else curves[c][-1]
                 by = float(S.bot[curves[c][-1]])
@@ -374,28 +437,35 @@ def track_runs(y, x0, x1, image=None, return_info=False, emb=None, linker=None, 
                     continue
                 gap = ty[js] - by
                 xp = S.x_bot[e] + S.slope_bot[e] * np.minimum(gap + K, dymax)
-                dx = np.abs(S.x_top[st_seg[js]] - xp)
+                sdx = S.x_top[st_seg[js]] - xp
+                dx = np.abs(sdx)
                 cd = np.linalg.norm(S.col[st_seg[js]] - S.col[e], axis=1)
                 ed = S.emb_dist(st_seg[js], e)
                 lim = p["gap_dx"] + p["gap_dx_slope"] * gap
                 ok = (dx <= lim) & (cd <= p["gap_col"]) & (ed <= p["gap_emb"]) & (starts_[js] != c)
-                if not ok.any():
-                    continue
+                if ok.any():
+                    R.append((c, e, js[ok], gap[ok], dx[ok], sdx[ok], lim[ok], cd[ok], ed[ok]))
+            if R:
+                k_ = np.array([len(r[2]) for r in R])
+                gid = np.repeat(np.arange(len(R)), k_)
+                cc = np.repeat([r[0] for r in R], k_)
+                ee = np.repeat([r[1] for r in R], k_)
+                jj, gg, dd, sdd, ll, cdd, edd = (np.concatenate([r[i] for r in R]) for i in range(2, 9))
+                sg = st_seg[jj]
                 if linker is not None or collect is not None:
-                    sg = st_seg[js[ok]]
-                    G = np.column_stack([gap[ok], dx[ok], dx[ok] / lim[ok], cd[ok], np.full(ok.sum(), S.slope_bot[e]),
-                                         S.slope_top[sg], np.abs(S.slope_top[sg] - S.slope_bot[e]),
-                                         np.full(ok.sum(), np.log1p(own_len[c])), np.log1p(S.len[sg]),
-                                         np.full(ok.sum(), ok.sum()), dx[ok] - dx[ok].min(), np.full(ok.sum(), S.x_bot[e])])
+                    last = np.array([curves[c][-1] for c in cc], np.int64)
+                    G = _gap_features(S, gid, cc, ee, last, sg, starts_[jj], gg, dd, sdd, ll, cdd, own_len,
+                                      mask, prob, image)
                     if collect is not None:
-                        collect["G"].append((np.full(ok.sum(), e), sg, G))
+                        collect["G"].append((ee, sg, G))
                 if linker is not None:
                     pg = linker.gap(G)
                     good = pg >= p["gap_p_min"]
-                    cand += [(-float(np.log(max(q_, 1e-4))), c, int(starts_[j])) for j, q_, g_ in zip(js[ok], pg, good) if g_]
+                    cand = [(-float(np.log(max(q_, 1e-4))), int(c), int(starts_[j]))
+                            for c, j, q_, g_ in zip(cc, jj, pg, good) if g_]
                 else:
-                    cand += [(d + 0.05 * g + 0.3 * q + p["w_gap_emb"] * h, c, int(starts_[j]))
-                             for j, g, d, q, h in zip(js[ok], gap[ok], dx[ok], cd[ok], ed[ok])]
+                    cand = [(d + 0.05 * g + 0.3 * q + p["w_gap_emb"] * h, int(c), int(starts_[j]))
+                            for c, j, g, d, q, h in zip(cc, jj, gg, dd, cdd, edd)]
             cand.sort()
             has_n, has_p = set(), set()
             head = list(range(len(curves)))
