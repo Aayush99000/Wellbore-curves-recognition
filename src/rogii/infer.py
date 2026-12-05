@@ -111,6 +111,22 @@ def run_wells(paths, nets, devices, pool, threshold, scratch="/tmp/prob", track_
     return results
 
 
+def map_wells(n_per_batch=25, n_hold=40):
+    """The wells notebook 14a saves maps for: ({batch: [ids]} of linker-training wells b01-b11, batch-12 tuning
+    ids = sample(40, rs 0) + sample(30, rs 1), batch-12 holdout ids = 40 of the rest, rs 3)."""
+    import pandas as pd
+    train = {}
+    for b in range(1, 12):
+        tag = f"b{b:02d}"
+        train[tag] = list(D.load_curves_csv(tag).sample(frac=1.0, random_state=0).head(n_per_batch)["id"])
+    b12 = D.load_curves_csv("b12")[["id"]]
+    tune = pd.concat([b12.sample(min(40, len(b12)), random_state=0), b12.sample(min(30, len(b12)), random_state=1)])
+    tune = tune.drop_duplicates("id")
+    rest = b12[~b12["id"].isin(tune["id"])]
+    hold = rest.sample(min(n_hold, len(rest)), random_state=3)
+    return train, list(tune["id"]), list(hold["id"])
+
+
 def find_file(name, root=None):
     root = root or D.input_root()
     for d, _, files in os.walk(root):

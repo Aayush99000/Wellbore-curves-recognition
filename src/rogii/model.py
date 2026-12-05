@@ -3,6 +3,9 @@
 - `CropSet`: crops held in RAM as PNG bytes and decoded per item (flips, brightness / contrast jitter);
   `instances=True` also returns the curve id of every pixel (0 = none);
 - `masked_loss`: BCE + Dice on the line target, only inside the evaluation zone (`valid`);
+- `skeleton_recall_loss`: 1 - share of the target's 1 px centre line that the prediction covers (Kirchhoff et
+  al. 2024): pushes the model to keep thin, faint and dashed curves connected;
+- `crop_weights`: sampling weights per training crop from its batch and number of curves (oversampling);
 - `embedding_loss`: discriminative loss (De Brabandere et al. 2017) on extra output channels: pixels of one
   curve pull to their curve's mean, the means of different curves push apart, so the tracker can tell which
   pieces belong to the same curve;
@@ -49,8 +52,8 @@ except ImportError:  # the CPU-only parts of the package do not need torch
 
 
 class CropSet(Dataset):
-    def __init__(self, items, augment=True, seed=0, instances=False):
-        self.items, self.augment, self.instances = items, augment, instances
+    def __init__(self, items, augment=True, seed=0, instances=False, skel=False):
+        self.items, self.augment, self.instances, self.skel = items, augment, instances, skel
         self.rng = np.random.default_rng(seed)
 
     def __len__(self):
@@ -77,7 +80,23 @@ class CropSet(Dataset):
         out = (x, torch.from_numpy(np.ascontiguousarray(line))[None], torch.from_numpy(np.ascontiguousarray(valid))[None])
         if self.instances:
             out += (torch.from_numpy(np.ascontiguousarray(inst).astype(np.int64)),)
+        if self.skel:
+            out += (torch.from_numpy(skeleton(line))[None],)
         return out
+
+
+def skeleton(line):
+    """float32 1 px centre line of a binary (H, W) target (skimage thinning)."""
+    from skimage.morphology import skeletonize
+    return skeletonize(np.ascontiguousarray(line) > 0).astype(np.float32)
+
+
+def crop_weights(meta, batch_w=None, crowd_w=0.0, crowd_from=3, crowd_to=15):
+    """Sampling weight per crop (rows of the crop meta table: batch, n_curves): batch_w[batch] (default 1) x
+    (1 + crowd_w x share of the way from `crowd_from` to `crowd_to` curves in the crop)."""
+    b = meta["batch"].map(lambda t: (batch_w or {}).get(t, 1.0)).to_numpy(float)
+    c = np.clip((meta["n_curves"].to_numpy(float) - crowd_from) / max(crowd_to - crowd_from, 1), 0, 1)
+    return b * (1.0 + crowd_w * c)
 
 
 def masked_loss(logits, y, valid, pos_weight=4.0):
@@ -91,6 +110,16 @@ def masked_loss(logits, y, valid, pos_weight=4.0):
     inter = (p * yv).sum((1, 2, 3))
     dice = 1 - (2 * inter + 1) / (p.sum((1, 2, 3)) + yv.sum((1, 2, 3)) + 1)
     return bce + dice.mean()
+
+
+def skeleton_recall_loss(logits, skel, valid):
+    """1 - (soft) share of the target's centre-line pixels the prediction covers, crops with a centre line only."""
+    p = torch.sigmoid(logits.float())
+    s = skel * valid
+    tot = s.sum((1, 2, 3))
+    rec = (p * s).sum((1, 2, 3)) / tot.clamp(min=1)
+    has = tot > 0
+    return (1 - rec[has]).mean() if has.any() else logits.sum() * 0.0
 
 
 def embedding_loss(emb, inst, valid, delta_v=0.5, delta_d=1.5, w_reg=0.001, max_px=20000):
@@ -148,7 +177,7 @@ def normalize(x):
 
 
 @torch.no_grad() if torch is not None else (lambda f: f)
-def predict_well(model, image, device, band=1024, overlap=64, batch=2, amp=True, emb_thr=None):
+def predict_well(model, image, device, band=1024, overlap=64, batch=2, amp=True, emb_thr=None, tta=False):
     """uint8 (H, W) curve probability for an (H, W, 3) uint8 image, in bands of `band` rows.
 
     With `emb_thr` (0..1) and an embedding head: returns (prob, (rows, cols, emb)) where emb (n, E) float16
@@ -170,6 +199,10 @@ def predict_well(model, image, device, band=1024, overlap=64, batch=2, amp=True,
         with torch.autocast("cuda", dtype=torch.float16, enabled=amp and str(device).startswith("cuda")):
             o = model(normalize(t)).float()
         p = torch.sigmoid(o[:, 0])
+        if tta:                                    # mirrored scan (curves have no left-right preference)
+            with torch.autocast("cuda", dtype=torch.float16, enabled=amp and str(device).startswith("cuda")):
+                of = model(normalize(t.flip(3))).float()
+            p = 0.5 * (p + torch.sigmoid(of[:, 0]).flip(2))
         pb = (p * 255).round().byte().cpu().numpy()
         for j, y in enumerate(sel):
             h = min(band, H - y)
