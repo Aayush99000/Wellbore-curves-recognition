@@ -56,12 +56,17 @@ def trace_npz(args):
         if kw.pop("use_linker", False):         # learned linker set by rogii.linker.set_global before the fork
             from . import linker as L
             linker = L._GLOBAL["linker"]
-        if policy is not None:                  # trace without the cap, drop weak pieces / curves, then cap
+        cf = kw.pop("curve_filter", None)       # {"path": pickled {"clf", "policy"}}: learned filter (notebook 19)
+        if policy is not None or cf:            # trace without the cap, drop weak pieces / curves, then cap
             kw["max_curves"] = 10 ** 6
         from threadpoolctl import threadpool_limits
         with threadpool_limits(1):
             cs = T.track_curves(prob >= int(round(threshold * 255)), image, emb=emb, linker=linker, prob=prob, **kw)
-        if policy is not None:
+        if cf:
+            import pickle
+            from . import curvefilter as CF
+            cs = CF.filter_curves(cs, prob, image, pickle.load(open(find_file(os.path.basename(cf["path"])) or cf["path"], "rb")))
+        elif policy is not None:
             cs = P.apply(cs, P.piece_stats(cs, prob), policy)
         return S.to_json(cs), ""
     except Exception as e:  # noqa: BLE001  (one bad well must not stop the submission)

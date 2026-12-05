@@ -69,7 +69,7 @@ def curve_rows(gt_curves, pred_curves, zone, wid=None):
             gi, pi = linear_sum_assignment(-F)
             matched[gi[F[gi, pi] >= PAIR_F_MIN]] = True
         ylo = [q[:, 1].min() for _, q in P]; yhi = [q[:, 1].max() for _, q in P]
-        for g, (_, q) in enumerate(G):
+        for g, (ci, q) in enumerate(G):
             q = q[np.argsort(q[:, 1], kind="stable")]
             others = [G[k] for k in range(ng) if k != g]
             coinc = float((_labels(q, others) >= 0).mean()) if others else 0.0
@@ -85,7 +85,7 @@ def curve_rows(gt_curves, pred_curves, zone, wid=None):
                     frag += 1; gaps.append(float(ylo[b] - yhi[a]))
                 else:
                     branch += 1
-            rows.append({"id": wid, "window": w, "n_gt": ng, "n_pred": npd, "matched": bool(matched[g]),
+            rows.append({"id": wid, "window": w, "curve": int(ci), "n_gt": ng, "n_pred": npd, "matched": bool(matched[g]),
                          "best_f": float(F[g].max()) if npd else 0.0, "covered": float(rec_any[g]) if npd else 0.0,
                          "n_cover": int((rec[g] >= 0.2).sum()) if npd else 0, "coincident": coinc,
                          "handoffs": max(len(runs) - 1, 0), "fragment": frag, "swap": swap, "branch": branch,
