@@ -185,15 +185,55 @@ def trace_well(args):
         return "[]"
 
 
+ORACLE_MODES = ("pred", "no_fp", "add_fn", "true")
+
+
+def _dilate(m, r, block=16384):
+    """Binary dilation by a (2r+1)^2 square, in row blocks (wells reach ~300k rows)."""
+    import cv2
+    out = np.zeros(m.shape, np.uint8)
+    k = np.ones((2 * r + 1, 2 * r + 1), np.uint8)
+    for y0 in range(0, m.shape[0], block):
+        a, b = max(0, y0 - r), min(m.shape[0], y0 + block + r)
+        d = cv2.dilate(m[a:b].astype(np.uint8), k)
+        out[y0:min(m.shape[0], y0 + block)] = d[y0 - a:y0 - a + min(block, m.shape[0] - y0)]
+    return out.astype(bool)
+
+
+def oracle_prob(prob, true, mode, r=3):
+    """Probability map with the model's errors partly replaced by the truth (mask ablations):
+    "pred" as predicted; "no_fp" with every pixel farther than r px from a true curve pixel set to 0 (false
+    detections removed); "add_fn" with every true curve pixel set to 255 (missed ink added); "true" the true
+    mask alone (255 on curve pixels: the tracker's ceiling)."""
+    if mode == "pred":
+        return prob
+    if true.shape != prob.shape:                       # defensive: crop / pad the mask to the map
+        t = np.zeros(prob.shape, bool)
+        h, w = min(true.shape[0], prob.shape[0]), min(true.shape[1], prob.shape[1])
+        t[:h, :w] = true[:h, :w]
+        true = t
+    if mode == "no_fp":
+        return np.where(_dilate(true, r), prob, 0).astype(np.uint8)
+    if mode == "add_fn":
+        return np.where(true, 255, prob).astype(np.uint8)
+    if mode == "true":
+        return true.astype(np.uint8) * 255
+    raise ValueError(mode)
+
+
 def track_stats(args):
-    """Pool worker for pruning studies: (image path, .npz with "prob", thresholds, tracker kwargs, use linker)
-    -> {threshold: (curves, piece stats)} with the curve cap lifted, as `rogii.prune.track_stats`."""
+    """Pool worker for pruning studies: (image path, .npz with "prob", thresholds, tracker kwargs, use linker
+    [, true mask path, oracle mode]) -> {threshold: (curves, piece stats)} with the curve cap lifted, as
+    `rogii.prune.track_stats`. With a mask path the map first goes through `oracle_prob`."""
     from threadpoolctl import threadpool_limits
     from . import prune as P
-    path, npz, thresholds, kw, use = args
+    path, npz, thresholds, kw, use = args[:5]
+    mask_path, mode = (args[5], args[6]) if len(args) > 6 else (None, "pred")
     try:
         from .infer import load_prob
         prob = load_prob(npz)[0]
+        if mode != "pred":
+            prob = oracle_prob(prob, D.load_mask(mask_path), mode)
         image = D.load_image(path)
         out = {}
         with threadpool_limits(1):
