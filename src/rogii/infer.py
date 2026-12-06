@@ -41,6 +41,17 @@ def load_prob(path):
     return prob, z
 
 
+_PICKLED = {}
+
+
+def _pickled(path):
+    """A pickled model found by file name under the inputs (else at `path`), loaded once per process."""
+    if path not in _PICKLED:
+        import pickle
+        _PICKLED[path] = pickle.load(open(find_file(os.path.basename(path)) or path, "rb"))
+    return _PICKLED[path]
+
+
 def trace_npz(args):
     """Worker: (image path, .npz from the GPU part, threshold, tracker kwargs[, use embeddings]) -> (JSON, error).
     Keeps the .npz, so several tracker settings can reuse one prediction."""
@@ -57,16 +68,19 @@ def trace_npz(args):
             from . import linker as L
             linker = L._GLOBAL["linker"]
         cf = kw.pop("curve_filter", None)       # {"path": pickled {"clf", "policy"}}: learned filter (notebook 19)
+        co = kw.pop("coincide", None)           # {"path": pickled {"clf", "p_min", "extend_L"}}: copies (notebook 20)
         if policy is not None or cf:            # trace without the cap, drop weak pieces / curves, then cap
             kw["max_curves"] = 10 ** 6
         from threadpoolctl import threadpool_limits
-        with threadpool_limits(1):
+        with threadpool_limits(1):              # the classifiers too: OpenMP threads in 4 workers thrash
             cs = T.track_curves(prob >= int(round(threshold * 255)), image, emb=emb, linker=linker, prob=prob, **kw)
-        if cf:
-            import pickle
-            from . import curvefilter as CF
-            cs = CF.filter_curves(cs, prob, image, pickle.load(open(find_file(os.path.basename(cf["path"])) or cf["path"], "rb")))
-        elif policy is not None:
+            if cf:
+                from . import curvefilter as CF
+                cs, pf = CF.filter_curves(cs, prob, image, _pickled(cf["path"]), return_p=True)
+                if co:
+                    from . import coincide as CO
+                    cs = CO.apply_model(cs, pf, prob, image, _pickled(co["path"]))
+        if policy is not None and not cf:
             cs = P.apply(cs, P.piece_stats(cs, prob), policy)
         return S.to_json(cs), ""
     except Exception as e:  # noqa: BLE001  (one bad well must not stop the submission)

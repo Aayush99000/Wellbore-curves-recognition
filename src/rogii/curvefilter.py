@@ -164,23 +164,28 @@ def well_rows(args):
         return None
 
 
-def apply(curves, p, lengths, policy):
-    """Keep curves with p >= p_min and length >= min_len; the max_curves best by p x length (rank "p_len") or p."""
+def apply(curves, p, lengths, policy, return_idx=False):
+    """Keep curves with p >= p_min and length >= min_len; the max_curves best by p x length (rank "p_len") or p.
+    `return_idx`: also the indices of the kept curves."""
     keep = [(p[k] * lengths[k] if policy.get("rank", "p_len") == "p_len" else p[k], k) for k in range(len(curves))
             if p[k] >= policy["p_min"] and lengths[k] >= policy.get("min_len", 50.0)]
     keep.sort(key=lambda t: -t[0])
-    return [curves[k] for _, k in keep[:int(policy["max_curves"])]]
+    idx = [k for _, k in keep[:int(policy["max_curves"])]]
+    out = [curves[k] for k in idx]
+    return (out, np.asarray(idx, int)) if return_idx else out
 
 
-def filter_curves(curves, prob, image, model):
-    """Inference: model = {"clf": fitted classifier on MODEL_FEATURES, "policy": {...}} -> kept curves."""
+def filter_curves(curves, prob, image, model, return_p=False):
+    """Inference: model = {"clf": fitted classifier on MODEL_FEATURES, "policy": {...}} -> kept curves
+    (`return_p`: and their p)."""
     pol = model["policy"]
     cs = prefilter(curves, pol.get("piece_min_len", 80.0))
     if not cs:
-        return cs
+        return (cs, np.zeros(0)) if return_p else cs
     X = curve_features(cs, prob, image, None)
     p = model["clf"].predict_proba(X[:, [CURVE_FEATURES.index(f) for f in MODEL_FEATURES]])[:, 1]
-    return apply(cs, p, np.array([_length(c) for c in cs]), pol)
+    out, idx = apply(cs, p, np.array([_length(c) for c in cs]), pol, return_idx=True)
+    return (out, p[idx]) if return_p else out
 
 
 def smooth(curves, k):
