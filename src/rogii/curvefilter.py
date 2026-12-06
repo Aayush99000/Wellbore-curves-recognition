@@ -184,14 +184,15 @@ def filter_curves(curves, prob, image, model):
 
 
 def smooth(curves, k):
-    """Each piece resampled every 1 px with x replaced by its running mean over k points (k odd; 1 = unchanged)."""
+    """Each piece with x replaced by its running mean over k points (k odd; 1 = unchanged). The points stay where
+    the tracker put them: resampling to 1 px first multiplied the points and made the official metric very slow."""
     if k <= 1:
         return curves
     out = []
     for pieces in curves:
         new = []
         for p in pieces:
-            q = resample_piece(np.asarray(p, float), 1.0)
+            q = np.asarray(p, float)
             if len(q) > k:
                 pad = np.r_[np.full(k // 2, q[0, 0]), q[:, 0], np.full(k // 2, q[-1, 0])]
                 q = np.column_stack([np.convolve(pad, np.ones(k) / k, mode="valid"), q[:, 1]])
