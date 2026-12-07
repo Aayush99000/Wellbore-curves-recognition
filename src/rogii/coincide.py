@@ -19,7 +19,11 @@ Per well, on the final curves (after the curve filter):
 - `oracle_copies(gt, curves, zone, kinds)`: ceiling: for every missed covered truth curve, a copy of the best
   traced curve ("twin") or of the traced points within TAU of it ("partial");
 - `copy_features(curves, p_filter, prob, image)` + `copy_labels(curves, gt, zone)`: copy candidates, one per
-  (curve, window): `COPY_FEATURES` and the number of missed truth curves a copy would match;
+  (curve, window): `COPY_FEATURES_ALL` (`COPY_FEATURES` + bundle features `OV_FEATURES`: other traced curves
+  along the piece), the number of missed truth curves a copy would match alone, and the number of copies in the
+  best joint choice (a missed curve that several pieces could match counts once);
+- `pick_copies(keys, X, model)`: which candidates to copy (threshold, optional crowded-window threshold and second
+  copies);
 - `branch_ends(curves)` + `extension_truth(gt, curves, ends)` + `extend(curves, ends, L)`: extension candidates,
   how far the end's truth curve really follows the host (`ok_rows`), and the extended curves;
 - `apply_model(curves, p_filter, prob, image, model)`: inference (copies with p >= p_min, extensions of L rows);
@@ -39,6 +43,9 @@ WIN = D.WINDOW
 COPY_FEATURES = ["log_len_w", "share_w", "sup_w", "p10_w", "width_w", "width_ratio", "width_std_w", "col_std_w",
                  "ink_w", "dup_w", "ends_w", "n_curves_w", "crowd_w", "xspan_w", "x_rel_w", "p_filter"] + \
                 ["c_" + f for f in CF.MODEL_FEATURES]
+# overlap ("bundle") features: partners = other curves with >= 50 % of the piece's samples within 3 px of them
+OV_FEATURES = ["ov_n", "ov_n20", "ov_share_max", "ov_rank", "ov_len_ratio", "ov_dp"]
+COPY_FEATURES_ALL = COPY_FEATURES + OV_FEATURES      # columns of copy_features' X
 END_FEATURES = ["log_len_k", "log_len_j", "dist", "through", "dslope", "p_k", "p_j", "rows_on"]
 
 
@@ -189,11 +196,29 @@ def oracle_copies(gt, curves, zone, kinds=("twin", "partial")):
 
 # ----------------------------------------------------------------------------------------------- copies
 
+def _overlaps(tree, own, win, r=3.0):
+    """{(k, w): {j: samples of k in window w within r of curve j}} for j != k."""
+    pr = tree.query_pairs(r, output_type="ndarray")
+    if len(pr) == 0:
+        return {}
+    pr = pr[own[pr[:, 0]] != own[pr[:, 1]]]
+    if len(pr) == 0:
+        return {}
+    both = np.concatenate([pr, pr[:, ::-1]])
+    key = np.unique(np.column_stack([both[:, 0], own[both[:, 1]]]), axis=0)      # (sample, other curve)
+    cnt = pd.DataFrame({"k": own[key[:, 0]], "w": win[key[:, 0]], "j": key[:, 1]}).groupby(["k", "w", "j"]).size()
+    out = {}
+    for (k, w, j), c in cnt.items():
+        out.setdefault((int(k), int(w)), {})[int(j)] = int(c)
+    return out
+
+
 def copy_features(curves, p_filter, prob, image):
-    """(keys [(k, w)], X (n, len(COPY_FEATURES)) float32): one candidate per curve and window it has samples in."""
+    """(keys [(k, w)], X (n, len(COPY_FEATURES_ALL)) float32): one candidate per curve and window it has samples
+    in."""
     n = len(curves)
     if n == 0:
-        return [], np.zeros((0, len(COPY_FEATURES)), np.float32)
+        return [], np.zeros((0, len(COPY_FEATURES_ALL)), np.float32)
     H, W = prob.shape
     C = CF.curve_features(curves, prob, image, None)[:, [CF.CURVE_FEATURES.index(f) for f in CF.MODEL_FEATURES]]
     wcol = CF.MODEL_FEATURES.index("width_mean")
@@ -201,7 +226,7 @@ def copy_features(curves, p_filter, prob, image):
     S = [CF._samples(c) for c in curves]
     lens = np.array([CF._length(c) for c in curves])
     if not any(len(s) for s in S):
-        return [], np.zeros((0, len(COPY_FEATURES)), np.float32)
+        return [], np.zeros((0, len(COPY_FEATURES_ALL)), np.float32)
     allp = np.concatenate([s for s in S if len(s)])
     own = np.concatenate([np.full(len(s), k) for k, s in enumerate(S)])
     tree = cKDTree(allp)
@@ -217,6 +242,8 @@ def copy_features(curves, p_filter, prob, image):
             if len(p) > 1:
                 E += [p[0], p[-1]]; eown += [k, k]
     win = np.floor(allp[:, 1] / WIN).astype(int)
+    ov = _overlaps(tree, own, win)
+    pf = np.asarray(p_filter, float)
     ends = {}
     if E:
         for e, near in zip(eown, tree.query_ball_point(np.asarray(E), r=6.0)):
@@ -237,23 +264,33 @@ def copy_features(curves, p_filter, prob, image):
     nw = present.groupby("w").size()
     keys, rows = [], []
     by_w = {w: (grp["k"].values, grp["xm"].values) for w, grp in present.groupby("w")}
+    cnt_kw = {(int(k), int(w)): int(c) for k, w, c in zip(a["k"], a["w"], a["cnt"])}
     for r in a.itertuples(index=False):
         k, w = int(r.k), int(r.w)
         ks, xs = by_w.get(w, (np.zeros(0, int), np.zeros(0)))
         crowd = int(((ks != k) & (np.abs(xs - r.xm) <= 50)).sum())
         ink = float(np.linalg.norm(np.array([r.c0, r.c1, r.c2]) - bg))
+        # bundle: other curves that run along this piece
+        sh = {j: c / r.cnt for j, c in ov.get((k, w), {}).items()}
+        part = [j for j, s in sh.items() if s >= 0.5]
+        plen = [cnt_kw.get((j, w), 0) for j in part]
         keys.append((k, w))
         rows.append([np.log1p(r.len_w), r.len_w / max(lens[k], 1.0), r.sup, r.p10, r.wd,
                      r.wd / max(float(C[k, wcol]), 1.0), 0.0 if np.isnan(r.wds) else r.wds,
                      float(np.nanmean([r.s0, r.s1, r.s2])) if r.cnt > 1 else 0.0, ink, r.dup,
                      len(ends.get((k, w), ())), int(nw.get(w, 0)), crowd, r.xmax - r.xmin, r.xm / W,
-                     float(p_filter[k])] + list(C[k]))
+                     float(pf[k])] + list(C[k]) +
+                    [len(part), sum(s >= 0.2 for s in sh.values()), max(sh.values(), default=0.0),
+                     sum(c > r.cnt for c in plen), r.cnt / max([r.cnt] + plen),
+                     float(pf[k] - max((pf[j] for j in part), default=0.0))])
     return keys, np.nan_to_num(np.asarray(rows, np.float32))
 
 
-def copy_labels(curves, gt, zone):
-    """{(k, w): (n, f)} for the in-zone (curve, window) pieces the metric sees: n = missed truth curves of the window
-    (unmatched by the metric's matching) that a copy of the piece would match (F >= 0.5), f = best F with one."""
+def copy_labels(curves, gt, zone, max_copies=3):
+    """{(k, w): (n, f, n_sel)} for the in-zone (curve, window) pieces the metric sees: n = missed truth curves of
+    the window (unmatched by the metric's matching) that a copy of the piece would match (F >= 0.5), f = best F
+    with one, n_sel = copies of the piece in the best joint choice (Hungarian between the missed truth curves and
+    up to `max_copies` copies of every piece): a missed curve that several pieces could match counts for one."""
     gt = D.parse_curves(gt) if isinstance(gt, str) else gt
     zone = D.parse_zone(zone)
     gw, pw = window_points(gt, zone), window_points(curves, zone)
@@ -261,14 +298,23 @@ def copy_labels(curves, gt, zone):
     for w, P in pw.items():
         G = gw.get(w, [])
         if not G:
-            out.update({(k, w): (0, 0.0) for k, _ in P})
+            out.update({(k, w): (0, 0.0, 0) for k, _ in P})
             continue
         F, _ = _F(G, P)
         m = _match(F)
         fn = [g for g in range(len(G)) if g not in m]
+        sel = np.zeros(len(P), int)
+        if fn:
+            Ff = F[fn]
+            cols = np.flatnonzero((Ff >= PAIR_F_MIN).any(0))
+            if len(cols):
+                rep = np.repeat(cols, max_copies)
+                gi, pi = linear_sum_assignment(-Ff[:, rep])
+                ok = Ff[:, rep][gi, pi] >= PAIR_F_MIN
+                np.add.at(sel, rep[pi[ok]], 1)
         for col, (k, _) in enumerate(P):
             f = F[fn, col] if fn else np.zeros(0)
-            out[(k, w)] = (int((f >= PAIR_F_MIN).sum()), float(f.max()) if len(f) else 0.0)
+            out[(k, w)] = (int((f >= PAIR_F_MIN).sum()), float(f.max()) if len(f) else 0.0, int(sel[col]))
     return out
 
 
@@ -381,17 +427,41 @@ def extend(curves, ends, L=None):
 
 # ----------------------------------------------------------------------------------------------- inference
 
+def _proba(clf, X, features):
+    cols = [COPY_FEATURES_ALL.index(f) for f in features]
+    return clf.predict_proba(X[:, cols])[:, 1]
+
+
+def pick_copies(keys, X, model):
+    """The (k, w) keys to copy (a key twice = two copies) for candidates (keys, X = copy_features' X):
+    model = {"clf", "features" (default COPY_FEATURES), "p_min", optional "p_min_crowd" + "crowd_n" (threshold for
+    windows with >= crowd_n traced curves), optional "clf2" + "features2" + "p2_min" (a second copy of a picked
+    piece)}."""
+    if model.get("clf") is None or not len(keys):
+        return []
+    X = np.asarray(X, np.float32)
+    p = _proba(model["clf"], X, model.get("features") or COPY_FEATURES)
+    thr = np.full(len(keys), float(model["p_min"]))
+    if model.get("p_min_crowd") is not None:
+        crowded = X[:, COPY_FEATURES_ALL.index("n_curves_w")] >= model.get("crowd_n", 9)
+        thr[crowded] = float(model["p_min_crowd"])
+    pick = p >= thr
+    out = [keys[i] for i in np.flatnonzero(pick)]
+    if model.get("clf2") is not None:
+        p2 = _proba(model["clf2"], X, model.get("features2") or model.get("features") or COPY_FEATURES)
+        out += [keys[i] for i in np.flatnonzero(pick & (p2 >= float(model["p2_min"])))]
+    return out
+
+
 def apply_model(curves, p_filter, prob, image, model):
-    """model = {"clf": classifier on COPY_FEATURES or None, "p_min": float, "extend_L": rows or 0}: the curves with
-    branch ends extended (through-branches only) plus the window copies the classifier picks."""
+    """model = {"clf": classifier or None, "p_min": float, "extend_L": rows or 0, ... (see pick_copies)}: the curves
+    with branch ends extended (through-branches only) plus the window copies the classifier picks."""
     out = curves
     if model.get("extend_L"):
         out = extend(curves, [e for e in branch_ends(curves, p_filter) if e["through"]], model["extend_L"])
     if model.get("clf") is not None and curves:
         keys, X = copy_features(curves, p_filter, prob, image)
-        if len(keys):
-            p = model["clf"].predict_proba(X)[:, 1]
-            out = list(out) + copies(curves, [keys[i] for i in np.flatnonzero(p >= model["p_min"])])
+        out = list(out) + copies(curves, pick_copies(keys, X, model))
     return out
 
 
@@ -420,7 +490,7 @@ def well_data(args):
         lab = copy_labels(curves, gt, zone)
         ends = extension_truth(gt, curves, branch_ends(curves, p))
         return {"curves": curves if keep else None, "p": p, "keys": keys, "X": X,
-                "lab": [lab.get(kw_, (-1, 0.0)) for kw_ in keys], "ends": ends, "diag": diagnose(gt, curves, zone)}
+                "lab": [lab.get(kw_, (-1, 0.0, -1)) for kw_ in keys], "ends": ends, "diag": diagnose(gt, curves, zone)}
     except Exception as e:  # noqa: BLE001
         import traceback
         print("well_data failed", path, repr(e)[:200], traceback.format_exc()[-600:], flush=True)
