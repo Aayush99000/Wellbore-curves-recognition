@@ -1,0 +1,302 @@
+# ======== post-processing (CPU): probability map + embeddings -> curves
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
+import cv2
+
+def runs_of(mask):
+    """Horizontal runs of a binary mask: arrays y, x0, x1 (inclusive), sorted by (y, x0)."""
+    H, W = mask.shape
+    m = np.zeros((H, W + 2), np.int8); m[:, 1:-1] = mask
+    d = np.diff(m, axis=1)
+    ys, xs = np.nonzero(d == 1)
+    ye, xe = np.nonzero(d == -1)
+    return ys.astype(np.int64), xs.astype(np.int64), (xe - 1).astype(np.int64)
+
+def _slope(yy, xx, n):
+    if len(yy) < 3:
+        return 0.0
+    yy, xx = yy[-n:], xx[-n:]
+    yc = yy - yy.mean()
+    den = (yc * yc).sum()
+    return float((yc * (xx - xx.mean())).sum() / den) if den > 0 else 0.0
+
+def _chain_points(cy, a, b):
+    """Polyline through the runs of a chain (one run per row); wide runs are traversed end to end."""
+    n = len(cy)
+    c = (a + b) / 2.0
+    w = b - a
+    if n == 1:
+        return _simplify(np.array([[a[0], cy[0]], [b[0], cy[0]]], float))
+    xs, ys = [], []
+    for k in range(n):
+        if w[k] <= 3:
+            xs.append(c[k]); ys.append(cy[k]); continue
+        pv = c[k - 1] if k > 0 else c[k + 1]
+        nx = c[k + 1] if k < n - 1 else c[k - 1]
+        near, far = (a[k], b[k]) if abs(a[k] - pv) <= abs(b[k] - pv) else (b[k], a[k])
+        xs += [near, far]; ys += [cy[k], cy[k]]
+        if k == 0 or k == n - 1:
+            continue
+        if abs(nx - near) < abs(nx - far) and abs(nx - c[k]) > 0:   # spike: go out and come back
+            xs.append(near); ys.append(cy[k])
+    return _simplify(np.column_stack([xs, ys]).astype(float))
+
+def _simplify(pts, tol=1.0):
+    if len(pts) <= 2:
+        return np.rint(pts).astype(int).tolist()
+    q = cv2.approxPolyDP(pts.astype(np.float32).reshape(-1, 1, 2), tol, False).reshape(-1, 2)
+    return np.rint(q).astype(int).tolist()
+
+P2 = dict(THR=128, EMB_T=1.2, GAP_MAX=300, DX0=6.0, DX_K=0.1, GAP_EMB_T=1.0, MIN_TRACK=100, MAX_CURVES=300,
+          SLOPE_N=12, NEAR_R=25, ABSORB=300, MIN_CHAIN_PX=0, BRIDGE=0)
+
+
+def build(y, x0, x1):
+    n = len(y)
+    BIG = np.int64(1 << 22)
+    k1 = y * BIG + x1; k0 = y * BIG + x0
+    lo = np.searchsorted(k1, (y + 1) * BIG + x0 - 1, "left")
+    hi = np.searchsorted(k0, (y + 1) * BIG + x1 + 1, "right")
+    cnt = np.maximum(hi - lo, 0)
+    a = np.repeat(np.arange(n), cnt)
+    b = (np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt)) + np.repeat(lo, cnt)
+    ok = y[b] == y[a] + 1
+    a, b = a[ok], b[ok]
+    down = np.bincount(a, minlength=n); up = np.bincount(b, minlength=n)
+    one = (down[a] == 1) & (up[b] == 1)
+    g = coo_matrix((np.ones(one.sum(), np.int8), (a[one], b[one])), shape=(n, n))
+    nc, lab = connected_components(g, directed=False)
+    return a, b, lab, nc
+
+
+def pixel_runs(py, px, y, x0, x1):
+    BIG = np.int64(1 << 22)
+    key = py.astype(np.int64) * BIG + px.astype(np.int64)
+    k0 = y * BIG + x0
+    r = np.searchsorted(k0, key, "right") - 1
+    ok = (r >= 0)
+    r = np.clip(r, 0, len(y) - 1)
+    ok &= key <= y[r] * BIG + x1[r]
+    return r, ok
+
+
+def curves_v2(prob, emb_pix=None, p=None):
+    """prob: HxW uint8; emb_pix: (py, px, pe) embeddings of (some) foreground pixels"""
+    p = dict(P2, **(p or {}))
+    mask = prob >= p["THR"]
+    y, x0, x1 = runs_of(mask)
+    if len(y) == 0:
+        return []
+    a, b, lab, nC = build(y, x0, x1)
+    w = (x1 - x0 + 1).astype(float)
+    # chain features
+    clen = np.bincount(lab, weights=w, minlength=nC)
+    order = np.lexsort((y, lab)); ls = lab[order]
+    st = np.flatnonzero(np.r_[True, ls[1:] != ls[:-1]]); en = np.r_[st[1:], len(order)]
+    top = order[st]; bot = order[en - 1]
+    cidx = [order[s:e] for s, e in zip(st, en)]
+    Y0 = y[top]; Y1 = y[bot]
+    XT = (x0[top] + x1[top]) / 2.0; XB = (x0[bot] + x1[bot]) / 2.0
+    ST = np.zeros(nC); SB = np.zeros(nC)
+    for c in range(nC):
+        if en[c] - st[c] >= 3:
+            ii = cidx[c]; cy = y[ii]; cx = (x0[ii] + x1[ii]) / 2.0
+            SB[c] = _slope(cy, cx, p["SLOPE_N"]); ST[c] = -_slope(cy[::-1], cx[::-1], p["SLOPE_N"])
+    E = None
+    if emb_pix is not None:
+        py, px, pe = emb_pix
+        r, ok = pixel_runs(py, px, y, x0, x1)
+        cl = lab[r[ok]]; pe = pe[ok].astype(np.float64)
+        D = pe.shape[1]
+        cnt = np.bincount(cl, minlength=nC).astype(float)
+        E = np.stack([np.bincount(cl, weights=pe[:, d], minlength=nC) for d in range(D)], 1)
+        has = cnt > 0
+        E[has] /= cnt[has, None]
+        Ecnt = cnt
+    # candidate pairs: touching chains
+    m = lab[a] != lab[b]
+    ca, cb = lab[a[m]], lab[b[m]]
+    pairs = np.unique(np.minimum(ca, cb) * nC + np.maximum(ca, cb))
+    pa, pb = pairs // nC, pairs % nC
+    cand = []
+    if E is not None:
+        ok2 = (Ecnt[pa] > 0) & (Ecnt[pb] > 0)
+        dist = np.where(ok2, np.linalg.norm(E[pa] - E[pb], axis=1), 9.0)
+    else:
+        dist = np.zeros(len(pa))
+    for d_, i, j in zip(dist, pa, pb):
+        cand.append((float(d_), int(i), int(j), 0))
+    if E is not None and p.get("NEAR_R", 0) > 0:
+        # chains close to each other (but not touching): the embedding decides
+        cx_ = np.r_[x0, x1].astype(float); cy_ = np.r_[y, y].astype(float); cl_ = np.r_[lab, lab]
+        sub = np.unique(np.r_[np.arange(0, len(cx_), 3), np.r_[top, bot], np.r_[top, bot] + len(y)])
+        tr = cKDTree(np.column_stack([cx_[sub], cy_[sub]]))
+        pr_ = tr.query_pairs(p["NEAR_R"], output_type="ndarray")
+        if len(pr_):
+            u = cl_[sub][pr_[:, 0]]; v = cl_[sub][pr_[:, 1]]
+            k = u != v
+            pp = np.unique(np.minimum(u[k], v[k]) * nC + np.maximum(u[k], v[k]))
+            pp = np.setdiff1d(pp, pairs)
+            qa, qb = pp // nC, pp % nC
+            ok3 = (Ecnt[qa] > 0) & (Ecnt[qb] > 0)
+            qa, qb = qa[ok3], qb[ok3]
+            dd = np.linalg.norm(E[qa] - E[qb], axis=1)
+            for d_, i, j in zip(dd, qa, qb):
+                if d_ <= p["EMB_T"]:
+                    cand.append((float(d_) + 0.02, int(i), int(j), 2))
+    # vertical gaps (dashed lines, broken strokes)
+    byTop = np.argsort(Y0, kind="stable"); tops = Y0[byTop]
+    big = clen >= p["MIN_CHAIN_PX"]
+    for i in range(nC):
+        lo = np.searchsorted(tops, Y1[i] + 2, "left"); hi = np.searchsorted(tops, Y1[i] + p["GAP_MAX"], "right")
+        js = byTop[lo:hi]
+        if len(js) == 0:
+            continue
+        gap = (Y0[js] - Y1[i]).astype(float)
+        dx = np.abs((XB[i] + SB[i] * gap * 0.5) - (XT[js] - ST[js] * gap * 0.5))
+        lim = p["DX0"] + p["DX_K"] * gap
+        mm = dx <= lim
+        if not mm.any():
+            continue
+        js, gap, dx, lim = js[mm], gap[mm], dx[mm], lim[mm]
+        if E is not None:
+            de = np.where((Ecnt[js] > 0) & (Ecnt[i] > 0), np.linalg.norm(E[js] - E[i], axis=1), 9.0)
+            cost = de + 0.5 * dx / lim + 0.002 * gap
+            keep = de <= p["GAP_EMB_T"]
+        else:
+            cost = dx / lim + 0.003 * gap; keep = np.ones(len(js), bool)
+        for j, c in zip(js[keep], cost[keep]):
+            cand.append((float(c) + 0.05, i, int(j), 1))
+    cand.sort()
+    root = np.arange(nC); csum = (E * Ecnt[:, None]).copy() if E is not None else None; ccnt = Ecnt.copy() if E is not None else None
+    nxt_gap = -np.ones(nC, np.int64); prv_gap = -np.ones(nC, np.int64)
+    def fr(u):
+        while root[u] != u:
+            root[u] = root[root[u]]; u = root[u]
+        return u
+    for c, i, j, kind in cand:
+        ri, rj = fr(i), fr(j)
+        if ri == rj:
+            continue
+        if E is not None:
+            if ccnt[ri] > 0 and ccnt[rj] > 0:
+                dm = np.linalg.norm(csum[ri] / ccnt[ri] - csum[rj] / ccnt[rj])
+                if dm > (p["GAP_EMB_T"] if kind == 1 else p["EMB_T"]):
+                    continue
+        if kind == 1:
+            if nxt_gap[i] >= 0 or prv_gap[j] >= 0:
+                continue
+            nxt_gap[i] = j; prv_gap[j] = i
+        root[ri] = rj
+        if E is not None:
+            csum[rj] += csum[ri]; ccnt[rj] += ccnt[ri]
+    if p.get("ABSORB", 0) > 0:
+        # small leftover groups (mixed pixels where curves overlap) join the closest large neighbour
+        glen = np.zeros(nC)
+        rr0 = np.array([fr(u) for u in range(nC)])
+        np.add.at(glen, rr0, clen)
+        for c, i, j, kind in sorted(cand, key=lambda t: t[0]):
+            if kind == 1: continue
+            ri, rj = fr(i), fr(j)
+            if ri == rj: continue
+            si, sj = glen[ri] < p["ABSORB"], glen[rj] < p["ABSORB"]
+            if si == sj: continue
+            small, large = (ri, rj) if si else (rj, ri)
+            root[small] = large; glen[large] += glen[small]
+    rr = np.array([fr(u) for u in range(nC)])
+    # junction vertices: vertex 2c = top of chain c, 2c+1 = bottom; a touching link joins bottom(A) with top(B)
+    vr = np.arange(2 * nC)
+    def fv(u):
+        while vr[u] != u:
+            vr[u] = vr[vr[u]]; u = vr[u]
+        return u
+    for ca_, cb_ in set(zip(lab[a[m]].tolist(), lab[b[m]].tolist())):
+        if rr[ca_] == rr[cb_]:
+            u, v = fv(2 * ca_ + 1), fv(2 * cb_)
+            if u != v: vr[u] = v
+    VT = np.array([fv(2 * c) for c in range(nC)]); VB = np.array([fv(2 * c + 1) for c in range(nC)])
+    grp_order = np.lexsort((Y0, rr))
+    g_s = rr[grp_order]
+    gst = np.flatnonzero(np.r_[True, g_s[1:] != g_s[:-1]]); gen = np.r_[gst[1:], len(grp_order)]
+    tracks = []
+    for s_, e_ in zip(gst, gen):
+        cs = grp_order[s_:e_]
+        L = clen[cs].sum()
+        if L >= p["MIN_TRACK"]:
+            tracks.append((L, cs))
+    tracks.sort(key=lambda t: -t[0])
+    out = []
+    for L, cs in tracks[: p["MAX_CURVES"]]:
+        out.append(_tour(cs, VT, VB, y, x0, x1, cidx))
+    tot, keep = 0, []
+    for c in out:                                        # at most 5,000,000 points per well
+        n_ = len(c)
+        if tot + n_ > 4_500_000: continue
+        tot += n_; keep.append(c)
+    return keep
+
+
+def _tour(cs, VT, VB, y, x0, x1, cidx):
+    """Covers every chain of a curve with continuous polylines: a depth-first walk over the junction graph that
+    retraces its steps instead of jumping (retraced points lie on the curve, so they cost no precision)."""
+    inc = {}
+    for c in cs:
+        inc.setdefault(VT[c], []).append((c, 1)); inc.setdefault(VB[c], []).append((c, 0))
+    polys = {}
+    def poly(c, down):
+        if c not in polys:
+            polys[c] = _chain_points(y[cidx[c]], x0[cidx[c]], x1[cidx[c]])
+        return polys[c] if down else polys[c][::-1]
+    seen = set(); pts = []
+    for c0 in cs:                      # cs is sorted by the top row: start each component at its top
+        if c0 in seen:
+            continue
+        seq = []                       # (chain, down, retrace)
+        start = VT[c0]
+        stack = [(start, iter(inc[start]))]
+        path = []
+        while stack:
+            v, it = stack[-1]
+            moved = False
+            for c, from_top in it:
+                if c in seen: continue
+                seen.add(c)
+                down = bool(from_top)
+                seq.append((c, down, False)); path.append((c, down))
+                w = VB[c] if down else VT[c]
+                stack.append((w, iter(inc[w]))); moved = True
+                break
+            if not moved:
+                stack.pop()
+                if path:
+                    c, down = path.pop(); seq.append((c, not down, True))
+        while seq and seq[-1][2]:
+            seq.pop()
+        if not seq: continue
+        if pts: pts.append(None)
+        run_len, last = 0.0, None
+        for c, down, _ in seq:
+            q = poly(c, down)
+            if not q: continue
+            arr = np.asarray(q, float)
+            seg = float(np.hypot(*np.diff(arr, axis=0).T).sum()) if len(arr) > 1 else 0.0
+            if last is not None: seg += float(np.hypot(arr[0][0] - last[0], arr[0][1] - last[1]))
+            if run_len + seg > 1.5e6:                    # the metric limits one piece to 2,000,000 px
+                pts.append(None); run_len = 0.0
+            run_len += seg; pts.extend(q); last = q[-1]
+    return pts
+
+PP_PARAMS = json.loads(os.environ.get("PP_PARAMS", "{}"))
+
+def post_job(args):
+    """CPU worker: probability map + embeddings saved by the GPU part -> JSON curves"""
+    path = args
+    try:
+        z = np.load(path)
+        prob = z["prob"]; emb = (z["y"], z["x"], z["e"])
+        os.remove(path)
+        return json.dumps(curves_v2(prob, emb, PP_PARAMS), separators=(",", ":"))
+    except Exception as ex:
+        print("post failed", path, repr(ex)[:200], flush=True)
+        return "[]"
