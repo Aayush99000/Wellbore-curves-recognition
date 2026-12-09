@@ -115,14 +115,41 @@ def decide(router, X):
     return router["model"].predict(X[FEATURES].values) > router["margin"]
 
 
+def mix_a(curves_a, curves_b, use_a, window=WINDOW):
+    """Window w from A if w in `use_a`, else from B, including windows that no feature row covers (no curve of
+    either with >= 50 points there). Notebook 23's `mix(a, b, use_b)` gave those windows to A, which cut B's
+    curves there even when every scored window came from B."""
+    a = parse_curves(curves_a) if isinstance(curves_a, str) else curves_a
+    b = parse_curves(curves_b) if isinstance(curves_b, str) else curves_b
+    use_a = set(use_a)
+    return keep_windows(a, lambda w: w in use_a, window) + keep_windows(b, lambda w: w not in use_a, window)
+
+
+def well_rows(curves_a, curves_b):
+    """(windows, feature rows) of one well: every window where A or B has a curve with >= 50 points."""
+    ws = sorted(set(window_stats(curves_a)) | set(window_stats(curves_b)))
+    return ws, window_features(curves_a, curves_b, ws)
+
+
+def routed_json(js_a, js_b, use_a, ws, serialize):
+    """Submission JSON of one well and how it was made ("a" / "b": that source's JSON verbatim, "mix").
+    `use_a`: bools per window of `ws` (True = A); `serialize`: curves (lists of pieces) -> JSON."""
+    a_w = {w for w, u in zip(ws, use_a) if u}
+    if not a_w:
+        return js_b, "b"
+    if len(a_w) == len(ws):
+        return js_a, "a"
+    return serialize(mix_a(js_a, js_b, a_w)), "mix"
+
+
 def route_well(curves_a, curves_b, router):
     """Routed curves (lists of pieces) of one well; windows of either prediction are decided by `router`."""
     import pandas as pd
-    ws = sorted(set(window_stats(curves_a)) | set(window_stats(curves_b)))
+    ws, X = well_rows(curves_a, curves_b)
     if not ws:
         return []
-    use_a = decide(router, pd.DataFrame(window_features(curves_a, curves_b, ws), columns=FEATURES))
-    return mix(curves_a, curves_b, {w for w, u in zip(ws, use_a) if not u})
+    use_a = decide(router, pd.DataFrame(X, columns=FEATURES))
+    return mix_a(curves_a, curves_b, {w for w, u in zip(ws, use_a) if u})
 
 
 def window_features(curves_a, curves_b, windows):
