@@ -57,7 +57,9 @@ def main():
     pool = mp.get_context("fork").Pool(nproc, maxtasksperchild=4)          # before CUDA
 
     import torch
-    devices = [f"cuda:{k}" for k in range(torch.cuda.device_count())] or ["cpu"]
+    torch.backends.cudnn.allow_tf32 = False      # Kaggle's T4s have no TF32: keep Ampere+ numerics close to them
+    torch.backends.cuda.matmul.allow_tf32 = False
+    devices =[f"cuda:{k}" for k in range(torch.cuda.device_count())] or ["cpu"]
     nets = [EM.load_net(a.ckpt, d, check=(not a.no_sha) and k == 0) for k, d in enumerate(devices)]
     print("devices:", devices, [torch.cuda.get_device_name(k) for k in range(torch.cuda.device_count())], flush=True)
     gpu = [ThreadPoolExecutor(1) for _ in devices]
