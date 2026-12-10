@@ -120,9 +120,10 @@ def check_curves_json(s):
             problems.append(f"curve {k} has non-finite coordinates")
         if len(a) and (np.abs(a) >= MAX_COORD).any():
             problems.append(f"curve {k} has coordinates >= {MAX_COORD:g}")
-        L = curve_length(parse_curves([c])[0]) if pts else 0.0
+        # metric.py limits every continuous part (between nulls), not the sum over a curve's parts
+        L = max((piece_length(p) for p in parse_curves([c])[0]), default=0.0) if pts else 0.0
         if L > MAX_CURVE_LENGTH:
-            problems.append(f"curve {k} length {L:.0f} > {MAX_CURVE_LENGTH}")
+            problems.append(f"curve {k} part length {L:.0f} > {MAX_CURVE_LENGTH}")
     if n_pts > MAX_POINTS:
         problems.append(f"{n_pts} points > {MAX_POINTS}")
     return problems
