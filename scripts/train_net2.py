@@ -1,0 +1,280 @@
+"""Resumable training of the net2 foreground + embedding model (rogii.net2) on the crops of scripts/prep_net2.py.
+
+One process, one GPU, AMP (bf16 on Ampere+, fp16 + GradScaler on V100 / T4), EMA of the weights, gradient clipping,
+AdamW with warm-up and cosine decay over --steps. Two stages: --crop-h rows (batch --batch) until --stage2-from, then
+--crop-h2 rows (batch --batch2). Crops with >= 6 curves are drawn --crowd-share of the time.
+
+`out/last.pt` (model, EMA, optimizer, scaler, step) is written every --save-every steps and when --max-minutes is
+reached, so a chain of short jobs (`sbatch --dependency=afterany:...`) continues with --resume; `out/ema_XXXXX.pt`
+(EMA weights only) every --keep-every steps; `out/log.csv` has the losses and the crop-validation metrics.
+
+    python scripts/train_net2.py --data .../crops --out .../runs/m01 --steps 20000 --resume --max-minutes 110
+"""
+import argparse
+import copy
+import math
+import os
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import DataLoader, WeightedRandomSampler
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+from rogii import net2 as N2  # noqa: E402
+
+
+def parse():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", required=True, help="crops folder (index.csv + shards)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--steps", type=int, default=20000)
+    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--crop-h", type=int, default=768)
+    ap.add_argument("--crop-w", type=int, default=1024)
+    ap.add_argument("--stage2-from", type=int, default=0, help="step from which --crop-h2 / --batch2 apply (0 = never)")
+    ap.add_argument("--crop-h2", type=int, default=1536)
+    ap.add_argument("--batch2", type=int, default=2)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--lr-enc", type=float, default=1e-4)
+    ap.add_argument("--wd", type=float, default=0.05)
+    ap.add_argument("--warmup", type=int, default=500)
+    ap.add_argument("--ema", type=float, default=0.999)
+    ap.add_argument("--clip", type=float, default=1.0)
+    ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--save-every", type=int, default=500)
+    ap.add_argument("--keep-every", type=int, default=5000)
+    ap.add_argument("--val-every", type=int, default=2000)
+    ap.add_argument("--val-crops", type=int, default=96)
+    ap.add_argument("--log-every", type=int, default=50)
+    ap.add_argument("--max-minutes", type=float, default=0, help="save and stop after this many minutes (0 = no limit)")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--backbone", default="convnext_base.fb_in22k_ft_in1k_384")
+    ap.add_argument("--emb-dim", type=int, default=16)
+    ap.add_argument("--no-chroma", action="store_true")
+    ap.add_argument("--no-gru", action="store_true")
+    ap.add_argument("--crowd-share", type=float, default=0.5)
+    ap.add_argument("--pos-weight", type=float, default=3.0)
+    ap.add_argument("--w-hard", type=float, default=0.5)
+    ap.add_argument("--w-emb", type=float, default=1.0)
+    ap.add_argument("--dv", type=float, default=0.15)
+    ap.add_argument("--dd", type=float, default=0.85)
+    ap.add_argument("--w-near", type=float, default=3.0)
+    ap.add_argument("--p-cross", type=float, default=0.25)
+    ap.add_argument("--p-faint", type=float, default=0.15)
+    ap.add_argument("--channels-last", type=int, default=1)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--bench", type=int, default=0, help="time this many steps, print speed / memory and exit")
+    return ap.parse_args()
+
+
+def lr_factor(step, a):
+    if step < a.warmup:
+        return (step + 1) / a.warmup
+    t = min(1.0, (step - a.warmup) / max(1, a.steps - a.warmup))
+    return 0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * t))
+
+
+def make_loader(a, train, step, stage2):
+    h, b = (a.crop_h2, a.batch2) if stage2 else (a.crop_h, a.batch)
+    ds = N2.CropData(a.data, train, h=h, w=a.crop_w, augment=True, p_cross=a.p_cross, p_faint=a.p_faint)
+    g = torch.Generator().manual_seed(a.seed * 1_000_003 + step)
+    n = max(1, a.steps - step) * b
+    sampler = WeightedRandomSampler(torch.as_tensor(N2.sample_weights(train, crowd_share=a.crowd_share)), n,
+                                    replacement=True, generator=g)
+
+    def init(wid):
+        info = torch.utils.data.get_worker_info()
+        info.dataset.rng = np.random.default_rng([a.seed, step, wid])
+
+    return DataLoader(ds, batch_size=b, sampler=sampler, num_workers=a.workers, pin_memory=True, drop_last=True,
+                      worker_init_fn=init, persistent_workers=False, prefetch_factor=4)
+
+
+def to_dev(img, inst, valid, dev, cl):
+    x = img.to(dev, non_blocking=True).permute(0, 3, 1, 2).float().div_(255)
+    if cl:
+        x = x.contiguous(memory_format=torch.channels_last)
+    return x, inst.to(dev, non_blocking=True), valid.to(dev, non_blocking=True)
+
+
+@torch.no_grad()
+def validate(net, val_batches, dev, amp_dt, cl):
+    net.eval()
+    tp = fp = fn = 0
+    same, diff, near = [], [], []
+    for img, inst, valid in val_batches:
+        x, inst, valid = to_dev(img, inst, valid, dev, cl)
+        with torch.autocast("cuda", dtype=amp_dt):
+            fg, emb = net(x)
+        p = torch.sigmoid(fg[:, 0].float()) >= 0.5
+        y = inst > 0
+        tp += int((p & y & valid).sum()); fp += int((p & ~y & valid).sum()); fn += int((~p & y & valid).sum())
+        for b in range(len(inst)):
+            lab = inst[b]
+            m = (lab > 0) & (lab < N2.SHARED) & valid[b]
+            if m.sum() < 50:
+                continue
+            u, inv = torch.unique(lab[m], return_inverse=True)
+            e = emb[b][:, m].float()
+            cnt = torch.bincount(inv, minlength=len(u)).float()
+            mu = torch.zeros(e.shape[0], len(u), device=dev).index_add_(1, inv, e) / cnt
+            same.append((e - mu[:, inv]).norm(dim=0).quantile(0.9).item())
+            if len(u) > 1:
+                dm = torch.cdist(mu.T, mu.T)
+                off = ~torch.eye(len(u), dtype=torch.bool, device=dev)
+                diff.append(dm[off].min().item())
+                nr = N2._near_pairs(lab.long(), u.long())
+                if (nr & off).any():
+                    near.append(dm[nr & off].min().item())
+    net.train()
+    pr, rc = tp / max(tp + fp, 1), tp / max(tp + fn, 1)
+    return {"val_prec": pr, "val_rec": rc, "val_f1": 2 * pr * rc / max(pr + rc, 1e-9),
+            "val_same_p90": float(np.median(same)) if same else np.nan,
+            "val_diff_min": float(np.median(diff)) if diff else np.nan,
+            "val_near_min": float(np.median(near)) if near else np.nan,
+            "val_near_lt05": float(np.mean(np.asarray(near) < 0.5)) if near else np.nan}
+
+
+def save(path, net, ema, opt, scaler, step, cfg, a):
+    tmp = path + ".tmp"
+    torch.save({"model": net.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
+                "scaler": scaler.state_dict() if scaler is not None else None, "step": step, "cfg": cfg,
+                "args": vars(a)}, tmp)
+    os.replace(tmp, path)
+
+
+def main():
+    a = parse()
+    os.makedirs(a.out, exist_ok=True)
+    t_start = time.time()
+    dev = "cuda"
+    cap = torch.cuda.get_device_capability()
+    amp_dt = torch.bfloat16 if cap[0] >= 8 else torch.float16
+    torch.backends.cudnn.benchmark = True
+    torch.manual_seed(a.seed)
+    cfg = {"backbone": a.backbone, "emb_dim": a.emb_dim, "chroma": not a.no_chroma, "gru": not a.no_gru}
+    last = os.path.join(a.out, "last.pt")
+    ck = torch.load(last, map_location="cpu", weights_only=False) if a.resume and os.path.exists(last) else None
+    net = N2.build_net2(ck["cfg"] if ck else cfg, pretrained=ck is None).to(dev)
+    if a.channels_last:
+        net = net.to(memory_format=torch.channels_last)
+    enc = [p for n, p in net.named_parameters() if n.startswith("encoder.")]
+    rest = [p for n, p in net.named_parameters() if not n.startswith("encoder.")]
+    groups = []
+    for ps, lr in ((enc, a.lr_enc), (rest, a.lr)):
+        groups.append({"params": [p for p in ps if p.ndim > 1], "lr": lr, "base_lr": lr, "weight_decay": a.wd})
+        groups.append({"params": [p for p in ps if p.ndim <= 1], "lr": lr, "base_lr": lr, "weight_decay": 0.0})
+    opt = torch.optim.AdamW(groups, betas=(0.9, 0.999))
+    scaler = torch.amp.GradScaler("cuda") if amp_dt == torch.float16 else None
+    ema = copy.deepcopy(net).eval()
+    for p in ema.parameters():
+        p.requires_grad_(False)
+    step = 0
+    if ck:
+        net.load_state_dict(ck["model"])
+        ema.load_state_dict(ck["ema"])
+        opt.load_state_dict(ck["opt"])
+        if scaler is not None and ck.get("scaler"):
+            scaler.load_state_dict(ck["scaler"])
+        step = int(ck["step"])
+        cfg = ck["cfg"]
+        del ck
+    print(f"device {torch.cuda.get_device_name(0)} cap {cap} amp {amp_dt} | params "
+          f"{sum(p.numel() for p in net.parameters()) / 1e6:.1f} M | step {step} / {a.steps} | cfg {cfg}", flush=True)
+    if step >= a.steps:
+        print("already finished", flush=True)
+        return
+
+    index = N2.read_index(a.data)
+    train, val = index[index["split"] == "train"].reset_index(drop=True), index[index["split"] == "val"]
+    print(f"crops: train {len(train)} from {train['id'].nunique()} wells (>= 6 curves: "
+          f"{(train['n_inst'] >= 6).mean():.3f}), val {len(val)} from {val['id'].nunique()} wells", flush=True)
+    vsel = val.sample(min(a.val_crops, len(val)), random_state=0).reset_index(drop=True)
+    vds = N2.CropData(a.data, vsel, h=a.crop_h, w=a.crop_w, augment=False)
+    val_batches = list(DataLoader(vds, batch_size=4, num_workers=4))
+
+    stage2 = bool(a.stage2_from) and step >= a.stage2_from
+    loader = make_loader(a, train, step, stage2)
+    it = iter(loader)
+    log_p = os.path.join(a.out, "log.csv")
+    acc, n_acc, t_log, t_data = {}, 0, time.time(), 0.0
+    net.train()
+    while step < a.steps:
+        if a.stage2_from and not stage2 and step >= a.stage2_from:
+            stage2 = True
+            loader = make_loader(a, train, step, stage2)
+            it = iter(loader)
+            print(f"step {step}: stage 2 ({a.crop_h2} rows, batch {a.batch2})", flush=True)
+        t0 = time.time()
+        img, inst, valid = next(it)
+        x, inst, valid = to_dev(img, inst, valid, dev, a.channels_last)
+        t_data += time.time() - t0
+        f = lr_factor(step, a)
+        for g in opt.param_groups:
+            g["lr"] = g["base_lr"] * f
+        with torch.autocast("cuda", dtype=amp_dt):
+            fg, emb = net(x)
+        loss, parts = N2.net2_loss(fg, emb, x.float(), inst, valid, pos_weight=a.pos_weight, w_hard=a.w_hard,
+                                   w_emb=a.w_emb, dv=a.dv, dd=a.dd, w_near=a.w_near)
+        if not torch.isfinite(loss):
+            print(f"step {step}: non-finite loss {parts}, batch skipped", flush=True)
+            opt.zero_grad(set_to_none=True)
+            step += 1
+            continue
+        opt.zero_grad(set_to_none=True)
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+        else:
+            loss.backward()
+        gn = torch.nn.utils.clip_grad_norm_(net.parameters(), a.clip)
+        if scaler is not None:
+            scaler.step(opt)
+            scaler.update()
+        else:
+            opt.step()
+        d = min(a.ema, (1 + step) / (10 + step))
+        with torch.no_grad():
+            ep, np_ = [p for p in ema.parameters()], [p for p in net.parameters()]
+            torch._foreach_lerp_(ep, np_, 1 - d)
+        step += 1
+        for k, v in {**parts, "loss": float(loss.detach()), "gnorm": float(gn)}.items():
+            acc[k] = acc.get(k, 0.0) + v
+        n_acc += 1
+        if a.bench and step >= a.bench + 5 and "bench_t0" not in acc:
+            torch.cuda.synchronize()
+            acc["bench_t0"], acc["bench_s0"] = time.time(), step
+        if a.bench and step >= a.bench * 2 + 5:
+            torch.cuda.synchronize()
+            dt = (time.time() - acc["bench_t0"]) / (step - acc["bench_s0"])
+            print(f"BENCH {torch.cuda.get_device_name(0)}: {dt:.3f} s/step (batch {a.batch} x {a.crop_h}x{a.crop_w}), "
+                  f"data wait {t_data / step:.3f} s/step, peak mem {torch.cuda.max_memory_allocated() / 2**30:.1f} GB, "
+                  f"20k steps = {20000 * dt / 3600:.1f} h", flush=True)
+            return
+        if step % a.log_every == 0 or step == a.steps:
+            dt = time.time() - t_log
+            row = {"step": step, "lr": opt.param_groups[2]["lr"], **{k: v / n_acc for k, v in acc.items()},
+                   "s_per_step": dt / n_acc, "data_s": t_data / n_acc,
+                   "mem_gb": torch.cuda.max_memory_allocated() / 2**30, "minutes": (time.time() - t_start) / 60}
+            if step % a.val_every == 0 or step == a.steps:
+                row.update(validate(ema, val_batches, dev, amp_dt, a.channels_last))
+            pd.DataFrame([row]).to_csv(log_p, mode="a", header=not os.path.exists(log_p), index=False)
+            print(" ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in row.items()), flush=True)
+            acc, n_acc, t_log, t_data = {}, 0, time.time(), 0.0
+        timeout = a.max_minutes and (time.time() - t_start) / 60 >= a.max_minutes
+        if step % a.save_every == 0 or step == a.steps or timeout:
+            save(last, net, ema, opt, scaler, step, cfg, a)
+        if step % a.keep_every == 0 or step == a.steps:
+            torch.save({"ema": {k: v.half() if v.is_floating_point() else v for k, v in ema.state_dict().items()},
+                        "cfg": cfg, "step": step}, os.path.join(a.out, f"ema_{step:05d}.pt"))
+        if timeout:
+            print(f"time limit: saved at step {step}", flush=True)
+            return
+    print(f"finished {a.steps} steps in {(time.time() - t_start) / 60:.0f} min (this job)", flush=True)
+
+
+if __name__ == "__main__":
+    main()
