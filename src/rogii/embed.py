@@ -241,6 +241,19 @@ def match_proba(feats, model):
     return 1 / (1 + np.exp(-(beta[0] + z @ beta[1:])))
 
 
+def match_probas(curves, prob, model=None, metric=None):
+    """Aeterna's P(match) of every curve (lists of (k, 2) pieces, as `data.parse_curves` gives); 0 if empty."""
+    model = model or ranked_model()
+    sample = getattr(metric, "_sample", None)
+    out = np.zeros(len(curves))
+    for i, c in enumerate(curves):
+        ps = [np.asarray(p, float) for p in c if len(p)]
+        if ps:
+            f, _ = curve_features(ps, prob, sample)
+            out[i] = float(match_proba(np.asarray(f, float)[None], model)[0])
+    return out
+
+
 def ranked_filter(curves, prob, model=None, metric=None, score_threshold=None, minimum_coverage=None):
     """Aeterna's version-5 filter: confidence floors, then drop the lowest P(match) curves below the threshold
     while keeping >= `minimum_coverage` of the curve-depth bands. Returns the kept curves in input order."""
