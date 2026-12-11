@@ -328,6 +328,33 @@ def trace_job(args):
         return {}, time.time() - t0, repr(ex)[:300]
 
 
+def trace_copy_job(args):
+    """CPU worker: like `trace_job` for one (THR, cutoff), plus the copy candidates of the kept curves (notebook 25:
+    `coincide.copy_features` with `match_probas` as the curve score, on the curves parsed back from their JSON).
+    args (maps .npz, deleted here; image path; THR; cutoff) -> ({"json", "keys", "X"} or None, seconds, error)."""
+    import time
+    from threadpoolctl import threadpool_limits
+    from . import coincide as CO
+    from .data import load_image, parse_curves
+    src, image_path, thr, st = args
+    t0 = time.time()
+    try:
+        prob, feats = load_maps(src)
+        os.remove(src)
+        try:
+            import metric
+        except ImportError:
+            metric = None
+        with threadpool_limits(1):
+            raw = raw_curves(prob, feats, {"THR": thr})
+            js = json.dumps(ranked_filter(raw, prob, ranked_model(), metric, score_threshold=st), separators=(",", ":"))
+            curves = parse_curves(js)
+            keys, X = CO.copy_features(curves, match_probas(curves, prob, metric=metric), prob, load_image(image_path))
+        return {"json": js, "keys": keys, "X": X}, time.time() - t0, None
+    except Exception as ex:  # noqa: BLE001
+        return None, time.time() - t0, repr(ex)[:300]
+
+
 def save_maps(path, prob, feats):
     y, x, e = feats
     np.savez_compressed(path, prob=prob, y=y.astype(np.int32), x=x.astype(np.int32), e=e.astype(np.float16))

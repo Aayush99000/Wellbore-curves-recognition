@@ -5,7 +5,9 @@ GPU(s), the vendored graph (THR) and Aeterna's ranked pruning (cutoff) in a CPU 
 with the official metric module on sys.path (its resampler is what the ranked filter uses on Kaggle).
 
 Writes {"EMB": {well: JSON}, "key": (THR, cutoff), "errors": {...}} to --out, every --save-every wells, and skips
-wells already in --out, so a job that hits its time limit can be resubmitted.
+wells already in --out, so a job that hits its time limit can be resubmitted. `--copy-features` also stores the copy
+candidates of every well's curves (notebook 25, `embed.trace_copy_job`) as "COPYF": {well: (keys, X)}, for
+notebook 26's copies of the embedding curves.
 
     python scripts/emb_hpc.py --test /path/to/rogii-wellbore-test --ckpt model.pt --out emb_test_24.pkl
 """
@@ -37,6 +39,7 @@ def main():
     ap.add_argument("--scratch", default=os.environ.get("TMPDIR", "/tmp"))
     ap.add_argument("--save-every", type=int, default=50)
     ap.add_argument("--no-sha", action="store_true")
+    ap.add_argument("--copy-features", action="store_true")
     a = ap.parse_args()
 
     metric_py = glob.glob(os.path.join(a.test, "**", "metric.py"), recursive=True)
@@ -48,6 +51,9 @@ def main():
     ids = list(pd.read_csv(ss[0], dtype={"id": str})["id"]) if ss else sorted(paths)
     done = pickle.load(open(a.out, "rb")) if os.path.exists(a.out) else {"EMB": {}, "errors": {}}
     out = {"EMB": dict(done["EMB"]), "key": (a.thr, a.cut), "errors": {}}
+    if a.copy_features:
+        out["COPYF"] = dict(done.get("COPYF", {}))
+        out["EMB"] = {w: js for w, js in out["EMB"].items() if w in out["COPYF"]}
     todo = [w for w in ids if w in paths and w not in out["EMB"]][:a.limit or None]
     nproc = a.procs or len(os.sched_getaffinity(0))
     scratch = os.path.join(a.scratch, f"emb_{os.getpid()}")
@@ -87,6 +93,9 @@ def main():
         ct.append(sec)
         if err:
             out["errors"][w] = err
+        elif a.copy_features:
+            out["EMB"][w] = res["json"]
+            out["COPYF"][w] = (res["keys"], res["X"])
         elif (a.thr, a.cut) in res:
             out["EMB"][w] = res[(a.thr, a.cut)]
 
@@ -102,7 +111,9 @@ def main():
             if err:
                 out["errors"][w] = err
             else:
-                cq.append((w, pool.apply_async(EM.trace_job, ((path, None, [a.thr], [a.cut]),))))
+                job = (EM.trace_copy_job, (path, paths[w], a.thr, a.cut)) if a.copy_features else \
+                    (EM.trace_job, (path, None, [a.thr], [a.cut]))
+                cq.append((w, pool.apply_async(job[0], (job[1],))))
         elif cq:
             collect(*cq.pop(0))
         while cq and cq[0][1].ready():
