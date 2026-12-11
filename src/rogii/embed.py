@@ -134,21 +134,65 @@ def embedding_maps(net, image, device, batch=6):
 _GRAPH = {}
 
 
-def load_graph(path=GRAPH_CELL, check=True):
-    """`curves_v2(prob, (py, px, pe), params)` from the vendored public cell (only its imports, functions and P2)."""
-    if path in _GRAPH:
-        return _GRAPH[path]
+class ParallelTraceGuard:
+    """Aeterna's parallel-trace merge guard (`research/embedding_graph.py`, Apache-2.0): every graph component keeps
+    its horizontal extent at rows y % 16 == 0; a union is refused when the two components are more than 8 px apart
+    at three consecutive samples (d, d + 16, d + 32)."""
+
+    def __init__(self, labels, rows, left, right, components):
+        self.ranges = [{} for _ in range(components)]
+        for i in np.flatnonzero(rows % 16 == 0):
+            self.ranges[labels[i]][int(rows[i])] = (int(left[i]), int(right[i]))
+
+    def conflict(self, first, second):
+        a, b = self.ranges[first], self.ranges[second]
+        if len(a) > len(b):
+            a, b = b, a
+        sep = {d for d, (l, r) in a.items() if d in b and max(b[d][0] - r, l - b[d][1]) > 8}
+        return any(d + 16 in sep and d + 32 in sep for d in sep)
+
+    def merge(self, source, target):
+        a, b = self.ranges[source], self.ranges[target]
+        if len(a) > len(b):
+            a, b = b, a
+        for d, (l, r) in a.items():
+            if d in b:
+                l, r = min(l, b[d][0]), max(r, b[d][1])
+            b[d] = l, r
+        self.ranges[source] = {}
+        self.ranges[target] = b
+
+
+# the four insertion points of the guard in the pinned cell (Aeterna's `load_embedding_graph(parallel_guard=True)`)
+GUARD_PATCH = [
+    ("    root = np.arange(nC);", "    guard = ParallelTraceGuard(lab, y, x0, x1, nC)\n    root = np.arange(nC);"),
+    ("        if kind == 1:\n            if nxt_gap", "        if guard.conflict(ri, rj):\n            continue\n        if kind == 1:\n            if nxt_gap"),
+    ("        root[ri] = rj", "        guard.merge(ri, rj)\n        root[ri] = rj"),
+    ("            root[small] = large;", "            if guard.conflict(small, large):\n                continue\n            guard.merge(small, large)\n            root[small] = large;"),
+]
+
+
+def load_graph(path=GRAPH_CELL, check=True, guard=False):
+    """`curves_v2(prob, (py, px, pe), params)` from the vendored public cell (only its imports, functions and P2);
+    `guard=True` adds Aeterna's parallel-trace merge guard."""
+    if (path, guard) in _GRAPH:
+        return _GRAPH[(path, guard)]
     src = open(path).read().rstrip("\n")
     if check and hashlib.sha256(src.encode()).hexdigest() != GRAPH_CELL_SHA256:
         raise ValueError("graph cell differs from the pinned public version")
+    if guard:
+        for a, b in GUARD_PATCH:
+            if src.count(a) != 1:
+                raise ValueError("expected one guard insertion point in the pinned graph")
+            src = src.replace(a, b)
     tree = ast.parse(src)
     tree.body = [n for n in tree.body
                  if isinstance(n, (ast.Import, ast.ImportFrom))
                  or isinstance(n, ast.FunctionDef) and n.name != "post_job"
                  or isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "P2"]
-    ns = {"np": np, "json": json, "os": os}
+    ns = {"np": np, "json": json, "os": os, "ParallelTraceGuard": ParallelTraceGuard}
     exec(compile(tree, path, "exec"), ns)
-    _GRAPH[path] = ns
+    _GRAPH[(path, guard)] = ns
     return ns
 
 
@@ -190,10 +234,10 @@ def limit_parts(curves, max_len=MAX_CURVE_LENGTH):
     return out
 
 
-def raw_curves(prob, feats, params=None):
-    """Public graph: competition-format curves (lists of [x, y] / None)."""
+def raw_curves(prob, feats, params=None, guard=False):
+    """Public graph: competition-format curves (lists of [x, y] / None); `guard` adds the parallel-trace guard."""
     p = {"GAP_MAX": 300, **(params or {})}
-    return limit_parts(load_graph()["curves_v2"](prob, feats, p))
+    return limit_parts(load_graph(guard=guard)["curves_v2"](prob, feats, p))
 
 
 # ---------------------------------------------------------------- ranked pruning (CPU)
