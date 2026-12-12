@@ -55,6 +55,34 @@ def trace_copy_job(args):
         return None, time.time() - t0, repr(ex)[:300]
 
 
+_CARD = {}                                             # refit window classifier, loaded before the pool forks
+
+
+def sections_job(args):
+    """CPU worker (--sections): depth-local sections + window classifier on all candidates + 300-curve cap
+    (`sections.section_job`, = the best variant of scripts/sections_hpc.py), serialised like sections_hpc."""
+    from threadpoolctl import threadpool_limits
+    from rogii import sections as SC, submit as S
+    src, image_path, params, cut, copies = args
+    t0 = time.time()
+    try:
+        prob, feats = EM.load_maps(src)
+        os.remove(src)
+        try:
+            import metric
+        except ImportError:
+            metric = None
+        with threadpool_limits(1):
+            cs, n = SC.section_job(prob, feats, params, _CARD, metric)
+        parts = [SC.to_parts(c) for c in cs]
+        js = D.curves_to_json(parts)
+        if S.check_curves_json(js):
+            js = S.to_json(parts, pack=True)
+        return {"json": js, "keys": None, "X": None, "n_cand": n}, time.time() - t0, None
+    except Exception as ex:  # noqa: BLE001
+        return None, time.time() - t0, repr(ex)[:300]
+
+
 def merge(files, out_path):
     out = {"EMB": {}, "errors": {}, "COPYF": {}}
     for f in files:
@@ -62,6 +90,8 @@ def merge(files, out_path):
         out["key"], out["params"], out["ckpt"] = d["key"], d.get("params"), d.get("ckpt")
         out["EMB"].update(d["EMB"])
         out["COPYF"].update(d.get("COPYF", {}))
+        out.setdefault("n_cand", {}).update(d.get("n_cand", {}))
+        out["sections"] = d.get("sections")
         out["errors"].update({w: e for w, e in d["errors"].items() if w not in d["EMB"]})
     out["errors"] = {w: e for w, e in out["errors"].items() if w not in out["EMB"]}
     if not out["COPYF"]:
@@ -87,6 +117,8 @@ def main():
     ap.add_argument("--scratch", default=os.environ.get("TMPDIR", "/tmp"))
     ap.add_argument("--save-every", type=int, default=10)
     ap.add_argument("--no-copies", action="store_true", help="skip the copy candidates (COPYF)")
+    ap.add_argument("--sections", default="", help="card.pkl of scripts/sections_hpc.py: depth-local sections + "
+                    "its refit window classifier instead of graph + ranked filter (implies --no-copies)")
     a = ap.parse_args()
     if a.merge:
         return merge(a.merge.split(","), a.out)
@@ -101,9 +133,18 @@ def main():
     k, n = map(int, a.shard.split("/"))
     ids = ids[k::n]
     params = {"THR": a.thr, "EMB_T": a.emb_t, "GAP_EMB_T": a.gap_emb_t}
-    copies = not a.no_copies
+    copies = not a.no_copies and not a.sections
+    job = trace_copy_job
+    if a.sections:
+        from rogii import sections as SC
+        _CARD.update(SC.load_window_card(a.sections))
+        params = {"THR": a.thr, **_CARD["params"]}
+        job = sections_job
+        print(f"sections: window model {_CARD['model']['kind']} threshold {_CARD['threshold']} pool {_CARD['pool']}, "
+              f"graph {params}", flush=True)
     done = pickle.load(open(a.out, "rb")) if os.path.exists(a.out) else {"EMB": {}, "COPYF": {}}
-    out = {"EMB": dict(done["EMB"]), "key": (a.thr, a.cut), "params": params, "ckpt": a.ckpt, "errors": {}}
+    out = {"EMB": dict(done["EMB"]), "key": (a.thr, a.cut), "params": params, "ckpt": a.ckpt, "errors": {},
+           "sections": a.sections or None, "n_cand": dict(done.get("n_cand", {}))}
     if copies:
         out["COPYF"] = dict(done.get("COPYF", {}))
         out["EMB"] = {w: js for w, js in out["EMB"].items() if w in out["COPYF"]}
@@ -150,6 +191,8 @@ def main():
             out["errors"][w] = err
         else:
             out["EMB"][w] = res["json"]
+            if "n_cand" in res:
+                out["n_cand"][w] = res["n_cand"]
             if copies:
                 out["COPYF"][w] = (res["keys"], res["X"])
 
@@ -164,7 +207,7 @@ def main():
             if err:
                 out["errors"][w] = err
             else:
-                cq.append((w, pool.apply_async(trace_copy_job, ((path, paths[w], params, a.cut, copies),))))
+                cq.append((w, pool.apply_async(job, ((path, paths[w], params, a.cut, copies),))))
         elif cq:
             collect(*cq.pop(0))
         while cq and cq[0][1].ready():
