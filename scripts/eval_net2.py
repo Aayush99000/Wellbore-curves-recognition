@@ -19,6 +19,11 @@ Writes --out/{summary.json, grid.csv, sweep.csv, buckets.csv, windows.csv.gz, pe
 scores), curves.pkl}.
 
     python scripts/eval_net2.py --ckpt runs/m01/ema_20000.pt --data .../data --metric-dir .../test --out runs/m01/eval
+
+v2 (Kaggle): `--maps-only` makes the maps and stops (GPU notebook; `--part k/n` for one GPU each); `--flux 0,0.25,0.75`
+makes one maps folder per DeepFlux blend alpha (`--maps`/a0, a0.25, ...: net2.flux_blend, one network pass) from a model
+with an offset head; `--input-root` = where the competition files are (default --data; /kaggle/input on Kaggle). A run
+whose maps are all cached needs no GPU.
 """
 import argparse
 import glob
@@ -61,7 +66,46 @@ def parse():
     ap.add_argument("--no-base", action="store_true", help="skip scoring the public checkpoint's notebook-22 curves")
     ap.add_argument("--keep-maps", type=int, default=1)
     ap.add_argument("--public-ckpt", default="/scratch/katoch.aa/rogii24/ckpt/model.pt")
+    ap.add_argument("--input-root", default="", help="competition files root (default: --data)")
+    ap.add_argument("--maps-only", action="store_true", help="make the maps (GPU) and stop")
+    ap.add_argument("--flux", default="", help="maps-only: DeepFlux blend alphas, one maps folder each (a<alpha>)")
+    ap.add_argument("--part", default="", help="maps-only: k/n, wells k, k+n, ...")
     return ap.parse_args()
+
+
+def maps_only(a, wells):
+    """GPU: maps of `wells` (np.savez_compressed, embed.load_maps format) into --maps, or --maps/a<alpha> per alpha."""
+    import torch
+    from rogii import net2 as N2
+    alphas = [float(v) for v in a.flux.split(",") if v.strip()] if a.flux else []
+    base = a.maps or os.path.join(a.out, "maps")
+    dirs = [os.path.join(base, f"a{al:g}") for al in alphas] if alphas else [base]
+    for d in dirs:
+        os.makedirs(d, exist_ok=True)
+    fl = [({"alpha": al} if al > 0 else None) for al in alphas] if alphas else [None]
+    if a.part:
+        k, n = map(int, a.part.split("/"))
+        wells = wells[k::n]
+    dev = "cuda"
+    net, ck = N2.load_net2(a.ckpt, dev)
+    print(f"maps-only {a.ckpt} step {ck.get('step')} cfg {ck.get('cfg')} | {len(wells)} wells | alphas {alphas} -> {dirs}",
+          flush=True)
+    t0, gt = time.time(), []
+    for i, w in enumerate(wells):
+        outs = [os.path.join(d, f"{w}.npz") for d in dirs]
+        if all(os.path.exists(o) for o in outs):
+            continue
+        t1 = time.time()
+        res = N2.embedding_maps2(net, D.load_image(D.train_image_path(w, "b12")), dev, band=a.band, halo=a.halo, flux=fl)
+        for o, (prob, (y, x, e)) in zip(outs, res):
+            np.savez_compressed(o + ".tmp.npz", prob=prob, y=y.astype(np.int32), x=x.astype(np.int32),
+                                e=e.astype(np.float16))
+            os.replace(o + ".tmp.npz", o)
+        gt.append(time.time() - t1)
+        if (i + 1) % 10 == 0:
+            print(f"  {i + 1}/{len(wells)} wells, {time.time() - t0:.0f} s", flush=True)
+    print(f"maps done: {len(gt)} wells in {time.time() - t0:.0f} s, median {np.median(gt) if gt else 0:.1f} s / well",
+          flush=True)
 
 
 def trace_cells(args):
@@ -97,13 +141,15 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     maps_dir = a.maps or os.path.join(a.out, "maps")
     os.makedirs(maps_dir, exist_ok=True)
-    os.environ["ROGII_INPUT"] = a.data
-    sys.path.insert(0, a.metric_dir)
-    import metric  # noqa: F401  (forked workers see it; ranked_filter uses metric._sample)
+    os.environ["ROGII_INPUT"] = a.input_root or a.data
     ev = json.load(open(os.path.join(a.data, "eval_wells.json")))
     tune, hold = ev["tune"][:a.limit or None], ev["hold"][:a.limit or None]
     sets = {"tune": tune, "hold": hold}
     wells = tune + hold
+    if a.maps_only:
+        return maps_only(a, wells)
+    sys.path.insert(0, a.metric_dir)
+    import metric  # noqa: F401  (forked workers see it; ranked_filter uses metric._sample)
     if a.cells:
         cells = [tuple(None if v == "default" else float(v) for v in c.split(":")) for c in a.cells.split(",")]
     else:

@@ -14,6 +14,10 @@ ROGII-Wellbore-curves-recognition, Apache-2.0: `runs/phase4b_curve2former/backbo
 - data: crops of the official instance masks (`train_masks_bXX/*.png`, as the public model was trained) cut at
   native resolution into binary shards (`ShardWriter`, `well_crops`), `CropData` reads them with flips, mild HSV
   jitter, channel permutation, faint-ink attenuation and synthetic crossings (a curve pasted from another crop);
+- v2 (optional, cfg["flux"]): a 2-channel DeepFlux head (offset of every pixel within `FLUX_R` px of an annotated
+  centerline to its nearest centerline pixel, trained on the 1-px polylines of the curves CSV stored with each crop as
+  the "center" part); at inference `flux_blend` casts the confident pixels' votes at their predicted centerline
+  positions and raises the probability there (Aeterna's `vote_map` / `blend`), so the output contract is unchanged;
 - `embedding_maps2`: whole-well inference in row bands (full width), returning what `embed.embedding_maps` returns
   (uint8 probability map; rows, columns and float16 embeddings of pixels with p >= 0.3), so `embed.raw_curves` +
   `embed.ranked_filter` run unchanged (the graph's EMB_T / GAP_EMB_T are retuned for the unit-sphere embedding).
@@ -98,16 +102,19 @@ def crop_origins(ids, zone, H, W, n, h, w, rng, pos=0.7, crowd_share=0.5, crowd_
     return out
 
 
-def well_crops(image_path, mask_path, zone, seed=0, h=1536, w=1024, n_min=12, n_max=48, per_curve=1.5):
-    """[(meta, {"img", "inst", "valid": PNG bytes})] of one well: scan, instance ids (official mask in the zone; 255 =
-    shared ink of two curves) and zone; n = clip(n_min + per_curve x curves in the zone, n_min, n_max) crops."""
-    from .data import load_image
+def well_crops(image_path, mask_path, zone, seed=0, h=1536, w=1024, n_min=12, n_max=48, per_curve=1.5, curves=None):
+    """[(meta, {"img", "inst", "valid"[, "center"]: PNG bytes})] of one well: scan, instance ids (official mask in the
+    zone; 255 = shared ink of two curves) and zone; n = clip(n_min + per_curve x curves in the zone, n_min, n_max)
+    crops. With `curves` (the curves CSV JSON) also "center": the annotated polylines drawn 1 px wide (curve k -> k+1)."""
+    from .crops import draw_instances
+    from .data import load_image, parse_curves
     img = load_image(image_path)
     ids = load_ids(mask_path)
     H, W = ids.shape
     if img.shape[:2] != (H, W):
         raise ValueError(f"image {img.shape[:2]} vs mask {(H, W)}")
     rng = np.random.default_rng(seed)
+    polys = parse_curves(curves) if curves is not None else None
     seen = np.zeros(256, bool)
     for zx0, zy0, zx1, zy1 in parse_zone(zone):
         r0, r1 = max(int(np.ceil(zy0)), 0), min(int(np.floor(zy1)) + 1, H)
@@ -131,7 +138,13 @@ def well_crops(image_path, mask_path, zone, seed=0, h=1536, w=1024, n_min=12, n_
         n_inst = int(len(np.setdiff1d(np.unique(inz), [0, SHARED])))
         meta = {"y0": y0, "x0": x0, "h": hh, "w": ww, "n_inst": n_inst, "valid_frac": float(valid.mean()),
                 "ink_frac": float((inz > 0).mean()) if len(inz) else 0.0, "well_curves": n_curves}
-        res.append((meta, {"img": _png(im), "inst": _png(lab), "valid": _png(valid.astype(np.uint8) * 255)}))
+        files = {"img": _png(im), "inst": _png(lab), "valid": _png(valid.astype(np.uint8) * 255)}
+        if polys is not None:
+            cen = draw_instances(polys, y0, x0, h, w, thickness=1, margin=8)
+            cen[hh:, :] = 0
+            cen[:, ww:] = 0
+            files["center"] = _png(cen)
+        res.append((meta, files))
     return res
 
 
@@ -158,7 +171,7 @@ class ShardWriter:
         if self.f is None or self.size >= self.limit:
             self._next()
         row = {**meta, "shard": self.name}
-        for p in self.PARTS:
+        for p in [q for q in self.PARTS if q in files] + [q for q in files if q not in self.PARTS]:
             b = files[p]
             row[f"off_{p}"], row[f"len_{p}"] = self.size, len(b)
             self.f.write(b)
@@ -194,15 +207,41 @@ except ImportError:  # the crop cutting does not need torch
     torch, nn, Dataset = None, None, object
 
 
+FLUX_R = 12              # px: pixels this close to an annotated centerline get an offset target
+FLUX_NONE = 127          # int8 offset target: no target at this pixel
+
+
+def flux_targets(center, r=FLUX_R):
+    """int8 (2, h, w): (dy, dx) from each pixel to its nearest centerline pixel (`center` > 0) when that is within r
+    px, else FLUX_NONE."""
+    h, w = center.shape
+    out = np.full((2, h, w), FLUX_NONE, np.int8)
+    on = center > 0
+    if not on.any():
+        return out
+    d, lab = cv2.distanceTransformWithLabels((~on).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    cy, cx = np.nonzero(on)                      # label k (1-based) = k-th zero pixel of the source in raster order
+    near = d <= r
+    yy, xx = np.nonzero(near)
+    k = lab[yy, xx] - 1
+    out[0, yy, xx] = np.clip(cy[k] - yy, -r, r).astype(np.int8)
+    out[1, yy, xx] = np.clip(cx[k] - xx, -r, r).astype(np.int8)
+    return out
+
+
 class CropData(Dataset):
     """Crops of a `ShardWriter` index. `__getitem__` returns (img uint8 (h, w, 3), inst uint8 (h, w), valid bool
-    (h, w)) of a random (h, w) window of the stored crop, augmented when `augment`."""
+    (h, w)) of a random (h, w) window of the stored crop, augmented when `augment`; with `flux` (and a "center" part in
+    the index) also int8 (2, h, w) DeepFlux offset targets (`flux_targets`)."""
 
     def __init__(self, folder, index, h=768, w=1024, augment=True, p_cross=0.25, p_faint=0.15, p_perm=0.3,
-                 p_hsv=0.5, p_flip=0.5):
+                 p_hsv=0.5, p_flip=0.5, flux=False):
         self.folder, self.index = folder, index.reset_index(drop=True)
         self.h, self.w, self.augment = h, w, augment
         self.p = dict(cross=p_cross, faint=p_faint, perm=p_perm, hsv=p_hsv, flip=p_flip)
+        self.flux = bool(flux)
+        if self.flux and "len_center" not in self.index:
+            raise ValueError("flux targets need crops with a 'center' part (prep with the curves CSV)")
         self.fds = {}
         self.rng = np.random.default_rng()
 
@@ -220,6 +259,7 @@ class CropData(Dataset):
         img = _unpng(self._read(i, "img"), color=True)
         inst = _unpng(self._read(i, "inst"))
         valid = _unpng(self._read(i, "valid")) > 0
+        cen = _unpng(self._read(i, "center")) if self.flux else None
         H, W = inst.shape
         h, w = min(self.h, H), min(self.w, W)
         best = None
@@ -233,43 +273,54 @@ class CropData(Dataset):
                 break
         _, y0, x0 = best
         img, inst, valid = img[y0:y0 + h, x0:x0 + w], inst[y0:y0 + h, x0:x0 + w], valid[y0:y0 + h, x0:x0 + w]
+        if cen is not None:
+            cen = cen[y0:y0 + h, x0:x0 + w]
         if (h, w) != (self.h, self.w):                    # stored crop smaller than asked: pad white / outside zone
             pi = np.full((self.h, self.w, 3), 255, np.uint8); pi[:h, :w] = img
             pl = np.zeros((self.h, self.w), np.uint8); pl[:h, :w] = inst
             pv = np.zeros((self.h, self.w), bool); pv[:h, :w] = valid
             img, inst, valid = pi, pl, pv
-        return img, inst, valid
+            if cen is not None:
+                pc = np.zeros((self.h, self.w), np.uint8); pc[:h, :w] = cen
+                cen = pc
+        return img, inst, valid, cen
 
     def __getitem__(self, i):
         rng = self.rng
-        img, inst, valid = self._window(i, rng)
+        img, inst, valid, cen = self._window(i, rng)
         if self.augment:
             p = self.p
             if rng.random() < p["flip"]:
                 img, inst, valid = img[:, ::-1], inst[:, ::-1], valid[:, ::-1]
+                cen = cen[:, ::-1] if cen is not None else None
             if rng.random() < p["flip"]:
                 img, inst, valid = img[::-1], inst[::-1], valid[::-1]
+                cen = cen[::-1] if cen is not None else None
             img, inst, valid = np.ascontiguousarray(img), np.ascontiguousarray(inst), np.ascontiguousarray(valid)
+            cen = np.ascontiguousarray(cen) if cen is not None else None
             if rng.random() < p["cross"]:
-                img, inst = self._cross(img, inst, valid, rng)
+                img, inst, cen = self._cross(img, inst, valid, cen, rng)
             if rng.random() < p["faint"]:
                 img = faint_ink(img, inst, rng)
             if rng.random() < p["perm"]:
                 img = np.ascontiguousarray(img[:, :, rng.permutation(3)])
             if rng.random() < p["hsv"]:
                 img = hsv_jitter(img, rng)
-        return torch.from_numpy(np.ascontiguousarray(img)), torch.from_numpy(np.ascontiguousarray(inst)), \
-            torch.from_numpy(np.ascontiguousarray(valid))
+        out = (torch.from_numpy(np.ascontiguousarray(img)), torch.from_numpy(np.ascontiguousarray(inst)),
+               torch.from_numpy(np.ascontiguousarray(valid)))
+        if self.flux:
+            out = out + (torch.from_numpy(flux_targets(cen)),)
+        return out
 
-    def _cross(self, img, inst, valid, rng):
+    def _cross(self, img, inst, valid, cen, rng):
         """Synthetic crossing: one curve of another crop multiplied onto this one (shifted sideways), id PASTED;
-        pixels where it meets this crop's ink become SHARED."""
+        pixels where it meets this crop's ink become SHARED. Its centerline (when the crop has one) is added too."""
         j = int(rng.integers(len(self)))
-        dimg, dinst, _ = self._window(j, rng)
+        dimg, dinst, _, dcen = self._window(j, rng)
         labs, cnt = np.unique(dinst[(dinst > 0) & (dinst < PASTED)], return_counts=True)
         labs = labs[cnt >= 300]
         if not len(labs):
-            return img, inst
+            return img, inst, cen
         m = cv2.dilate((dinst == rng.choice(labs)).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
         dx = int(rng.integers(-256, 257))
         m = np.roll(m, dx, axis=1)
@@ -279,14 +330,18 @@ class CropData(Dataset):
         elif dx < 0:
             m[:, dx:] = False
         if m.sum() < 100:
-            return img, inst
+            return img, inst, cen
         img = img.copy()
         img[m] = (img[m].astype(np.uint16) * dimg[m].astype(np.uint16) // 255).astype(np.uint8)
         inst = inst.copy()
         ink = (cv2.dilate((dimg < 200).any(-1).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & m
         inst[ink & (inst == 0)] = PASTED
         inst[ink & (inst > 0) & (inst != PASTED)] = SHARED
-        return img, inst
+        if cen is not None and dcen is not None:
+            dc = np.roll(dcen, dx, axis=1) > 0
+            cen = cen.copy()
+            cen[dc & m] = PASTED
+        return img, inst, cen
 
 
 def faint_ink(img, inst, rng):
@@ -348,11 +403,12 @@ if nn is not None:
             return self.block(x)
 
     class Net2(nn.Module):
-        """ConvNeXt + vertical BiGRU U-Net -> (foreground logit (B, 1, H, W), unit embedding (B, E, H, W)).
-        Input: float (B, 3, H, W) in 0..1, H and W multiples of 32."""
+        """ConvNeXt + vertical BiGRU U-Net -> (foreground logit (B, 1, H, W), unit embedding (B, E, H, W)[, offset
+        to the nearest centerline in FLUX_R units (B, 2, H, W) when `flux`]). Input: float (B, 3, H, W) in 0..1, H and W
+        multiples of 32."""
 
         def __init__(self, backbone="convnext_base.fb_in22k_ft_in1k_384", emb_dim=16, pretrained=True, chroma=True,
-                     gru=True):
+                     gru=True, flux=False):
             super().__init__()
             import timm
             self.encoder = timm.create_model(backbone, pretrained=pretrained, features_only=True)
@@ -367,6 +423,7 @@ if nn is not None:
             self.up1 = ConvBlock(96 + 3 + int(chroma), 64)
             self.head_fg = nn.Conv2d(64, 1, 1)
             self.head_emb = nn.Conv2d(64, emb_dim, 1)
+            self.head_off = nn.Conv2d(64, 2, 1) if flux else None   # DeepFlux offset (dy, dx) / FLUX_R
             self.register_buffer("mean", torch.tensor([.485, .456, .406]).view(1, 3, 1, 1))
             self.register_buffer("std", torch.tensor([.229, .224, .225]).view(1, 3, 1, 1))
 
@@ -380,15 +437,17 @@ if nn is not None:
             d = self.up2(F.interpolate(d, scale_factor=2.0, mode="bilinear", align_corners=False))
             full = [x, x.amax(1, keepdim=True) - x.amin(1, keepdim=True)] if self.chroma else [x]
             d = self.up1(torch.cat([up(d, x), *full], 1))
-            return self.head_fg(d), F.normalize(self.head_emb(d).float(), dim=1, eps=1e-6)
+            out = (self.head_fg(d), F.normalize(self.head_emb(d).float(), dim=1, eps=1e-6))
+            return out + (self.head_off(d),) if self.head_off is not None else out
 
 
 def build_net2(cfg, pretrained=True):
     return Net2(cfg.get("backbone", "convnext_base.fb_in22k_ft_in1k_384"), cfg.get("emb_dim", 16), pretrained,
-                cfg.get("chroma", True), cfg.get("gru", True))
+                cfg.get("chroma", True), cfg.get("gru", True), cfg.get("flux", False))
 
 
-VAL_KEYS = ["val_prec", "val_rec", "val_f1", "val_same_p90", "val_diff_min", "val_near_min", "val_near_lt05"]
+VAL_KEYS = ["val_prec", "val_rec", "val_f1", "val_same_p90", "val_diff_min", "val_near_min", "val_near_lt05",
+            "val_flux_px"]
 
 
 def read_log(path):
@@ -480,16 +539,62 @@ def net2_loss(fg, emb, img, inst, valid, pos_weight=3.0, hard_ink=0.5, hard_bg=0
                    "emb": float(l_emb.detach()), **es}
 
 
+def flux_loss(off, tgt, valid, beta=0.1):
+    """Smooth-L1 of the predicted offsets (B, 2, H, W, in FLUX_R units) against the int8 targets (B, 2, H, W,
+    FLUX_NONE = none) over the in-zone pixels that have a target."""
+    m = (tgt[:, 0] != FLUX_NONE) & valid
+    if not m.any():
+        return off.sum() * 0.0
+    t = tgt.float().permute(0, 2, 3, 1)[m] / FLUX_R
+    o = off.float().permute(0, 2, 3, 1)[m]
+    return F.smooth_l1_loss(o, t, beta=beta)
+
+
+def flux_blend(p, off, alpha=0.25, sigma=1.25, p_src=0.55, mass0=2.5, gain=2.0, top=0.9):
+    """DeepFlux votes (after Aeterna's `vote_mass` / `vote_map` / `blend`): pixels with p > p_src deposit p at their
+    predicted nearest centerline pixel (offset x FLUX_R, rounded); the mass is smoothed by a peak-normalised Gaussian
+    (sigma), mapped to top x sigmoid(gain x (mass - mass0)), and p + alpha x max(vote - p, 0) is returned.
+    p (H, W) float in 0..1, off (2, H, W) in FLUX_R units (torch, same device)."""
+    if alpha <= 0:
+        return p
+    h, w = p.shape
+    ys, xs = torch.nonzero(p > p_src, as_tuple=True)
+    if not len(ys):
+        return p
+    ty = (ys.float() + off[0, ys, xs].float() * FLUX_R).round().long().clamp(0, h - 1)
+    tx = (xs.float() + off[1, ys, xs].float() * FLUX_R).round().long().clamp(0, w - 1)
+    mass = torch.zeros(h * w, device=p.device, dtype=torch.float32).index_add_(0, ty * w + tx, p[ys, xs].float())
+    mass = mass.view(1, 1, h, w)
+    if sigma > 0:
+        r = max(1, int(np.ceil(3 * sigma)))
+        g = torch.exp(-torch.arange(-r, r + 1, device=p.device, dtype=torch.float32) ** 2 / (2 * sigma ** 2))
+        mass = F.conv2d(mass, g.view(1, 1, 1, -1), padding=(0, r))
+        mass = F.conv2d(mass, g.view(1, 1, -1, 1), padding=(r, 0))
+    vote = top * torch.sigmoid(gain * (mass[0, 0] - mass0))
+    return p + alpha * (vote - p).clamp(min=0)
+
+
 # ---------------------------------------------------------------- inference (GPU)
 
-def embedding_maps2(net, image, device, band=1536, halo=128, emb_thr=EMB_THR, amp=True):
+def embedding_maps2(net, image, device, band=1536, halo=128, emb_thr=EMB_THR, amp=True, flux=None):
     """Like `embed.embedding_maps`: uint8 probability (H, W) and (rows, cols, float16 embeddings) of the pixels with
-    p >= emb_thr, from row bands of `band` rows (+ `halo` rows of context on both sides) over the full width."""
+    p >= emb_thr, from row bands of `band` rows (+ `halo` rows of context on both sides) over the full width.
+    `flux` (a dict of `flux_blend` keywords, model with an offset head): the probability is the DeepFlux-blended one
+    (votes cast over the whole band, halo included). A list of such dicts returns a list of (prob, feats), one per
+    dict, from one pass of the network (None in the list = no blending)."""
+    many = isinstance(flux, (list, tuple))
+    fl = list(flux) if many else [flux]
+    res = _maps_bands(net, image, device, band, halo, emb_thr, amp, fl)
+    return res if many else res[0]
+
+
+def _maps_bands(net, image, device, band, halo, emb_thr, amp, fl):
     h, w = image.shape[:2]
     wp = int(np.ceil(w / 32) * 32)
     side = band + 2 * halo
-    prob = np.zeros((h, w), np.uint8)
-    ys, xs, es = [], [], []
+    nv = len(fl)
+    prob = [np.zeros((h, w), np.uint8) for _ in range(nv)]
+    ys, xs, es = [[] for _ in range(nv)], [[] for _ in range(nv)], [[] for _ in range(nv)]
     cuda = str(device).startswith("cuda")
     dt = torch.bfloat16 if cuda and torch.cuda.get_device_capability(device)[0] >= 8 else torch.float16
     with torch.no_grad():
@@ -498,19 +603,32 @@ def embedding_maps2(net, image, device, band=1536, halo=128, emb_thr=EMB_THR, am
             a, b = max(0, y - halo), min(h, y + band + halo)
             t[a - (y - halo):a - (y - halo) + (b - a), :w] = image[a:b]
             x = torch.from_numpy(t).to(device).permute(2, 0, 1)[None].float() / 255
-            with torch.autocast("cuda", dtype=dt, enabled=amp and str(device).startswith("cuda")):
-                fg, emb = net(x)
+            with torch.autocast("cuda", dtype=dt, enabled=amp and cuda):
+                out = net(x)
+            fg, emb = out[0], out[1]
             hh = min(band, h - y)
-            p = torch.sigmoid(fg[0, 0, halo:halo + hh, :w].float())
-            prob[y:y + hh] = (p * 255).round().byte().cpu().numpy()
-            fy, fx = torch.nonzero(p >= emb_thr, as_tuple=True)
-            es.append(emb[0][:, fy + halo, fx].T.half().cpu().numpy())
-            ys.append((fy + y).int().cpu().numpy())
-            xs.append(fx.int().cpu().numpy())
-    e_dim = es[0].shape[1] if es else 16
-    if not ys:
-        return prob, (np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros((0, e_dim), np.float16))
-    return prob, (np.concatenate(ys), np.concatenate(xs), np.concatenate(es))
+            p_band = torch.sigmoid(fg[0, 0, :, :w].float())
+            for k, f in enumerate(fl):
+                if f:
+                    if len(out) < 3:
+                        raise ValueError("flux blending needs a model with an offset head")
+                    pb = flux_blend(p_band, out[2][0, :, :, :w], **f)
+                else:
+                    pb = p_band
+                p = pb[halo:halo + hh]
+                prob[k][y:y + hh] = (p * 255).round().clamp(0, 255).byte().cpu().numpy()
+                fy, fx = torch.nonzero(p >= emb_thr, as_tuple=True)
+                es[k].append(emb[0][:, fy + halo, fx].T.half().cpu().numpy())
+                ys[k].append((fy + y).int().cpu().numpy())
+                xs[k].append(fx.int().cpu().numpy())
+    res = []
+    for k in range(nv):
+        if not ys[k]:
+            e_dim = 16
+            res.append((prob[k], (np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros((0, e_dim), np.float16))))
+        else:
+            res.append((prob[k], (np.concatenate(ys[k]), np.concatenate(xs[k]), np.concatenate(es[k]))))
+    return res
 
 
 def read_index(folder, split=None):
