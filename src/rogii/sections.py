@@ -200,16 +200,17 @@ def window_proba(X, model):
     return 1 / (1 + np.exp(-(beta[0] + z @ beta[1:])))
 
 
-def drop_windows(curves, reject, width=WINDOW):
+def drop_windows(curves, reject, width=WINDOW, return_index=False):
     """Cut the bands {(curve index, band)} in `reject` out of the curves (explicit gaps, ids kept; curves with
-    nothing left are dropped)."""
+    nothing left are dropped). `return_index`: also the input index of every output curve."""
     by = {}
     for i, k in reject:
         by.setdefault(i, []).append(k)
-    out = []
+    out, idx = [], []
     for i, c in enumerate(curves):
         if i not in by:
             out.append(c)
+            idx.append(i)
             continue
         parts = to_parts(c)
         end = max(q[:, 1].max() for q in parts)
@@ -223,7 +224,8 @@ def drop_windows(curves, reject, width=WINDOW):
         c2 = from_parts(kept)
         if c2:
             out.append(c2)
-    return EM.limit_parts(out)
+            idx.append(i)
+    return (EM.limit_parts(out), idx) if return_index else EM.limit_parts(out)
 
 
 def window_prune(curves, prob, model=None, threshold=None, metric=None, proba=None):
@@ -275,3 +277,39 @@ def ranked_index(curves, prob, metric=None, **kw):
     """Indices of the curves Aeterna's ranked filter keeps (`embed.ranked_filter`, input order)."""
     kept = {id(c) for c in EM.ranked_filter(curves, prob, metric=metric, **kw)}
     return [i for i, c in enumerate(curves) if id(c) in kept]
+
+
+def load_window_card(path, name=None):
+    """{"model", "threshold", "pool", "params"} of a refit window classifier saved by `scripts/sections_hpc.py`
+    (card.pkl; `name` = one of its refit variants, default the best one)."""
+    import pickle
+    card = pickle.load(open(path, "rb"))
+    r = card["refit"][name or card["best"]]
+    return {"model": r["model"], "threshold": r["threshold"], "pool": r["pool"], "params": card["params"]}
+
+
+def refit_proba(m, X):
+    """P(matched) of a refit window model (logistic, or the logistic + HGB average) on (n, 16) features."""
+    if not len(X):
+        return np.zeros(0)
+    p = m["lr"].predict_proba(X)[:, 1]
+    if m["kind"] == "avg":
+        p = 0.5 * p + 0.5 * m["hgb"].predict_proba(X)[:, 1]
+    return p
+
+
+def finish_sections(curves, prob, rows, P, threshold, metric=None, max_curves=300):
+    """Window pruning (drop every (curve, band) with P < threshold; `rows` from `window_features`) and the curve
+    cap by P(match) of the pruned curves: the test-time version of sections_hpc's `build` (all-candidates pool)."""
+    rej = [(int(r[0]), int(r[1])) for r, p in zip(rows, P) if p < threshold]
+    cs = drop_windows(curves, rej) if rej else curves
+    return cap_curves(cs, prob, max_curves, metric) if len(cs) > max_curves else cs
+
+
+def section_job(prob, feats, params, card, metric=None):
+    """One test well: sections + window features + refit window classifier (all candidates) + cap ->
+    (final curves in competition format, number of candidates)."""
+    cs = section_curves(prob, feats, params, guard=True)
+    rows = window_features(cs, prob, metric)
+    P = refit_proba(card["model"], np.array([r[2] for r in rows], float).reshape(-1, 16))
+    return finish_sections(cs, prob, rows, P, card["threshold"], metric), len(cs)
