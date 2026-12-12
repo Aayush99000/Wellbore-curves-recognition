@@ -171,6 +171,8 @@ def main():
         ck_path = a.ckpt
         if a.ckpt == "public":
             info = {"step": None, "cfg": "public ResNet-34"}
+        elif not os.path.isfile(a.ckpt):                   # e.g. the maps folder itself (maps made elsewhere)
+            info = {"step": None, "cfg": a.ckpt}
         else:
             ck = torch.load(a.ckpt, map_location="cpu", weights_only=False)
             info = {"step": ck.get("step"), "cfg": ck.get("cfg")}
