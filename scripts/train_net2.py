@@ -68,6 +68,7 @@ def parse():
     ap.add_argument("--dv", type=float, default=0.15)
     ap.add_argument("--dd", type=float, default=0.85)
     ap.add_argument("--w-near", type=float, default=3.0)
+    ap.add_argument("--near-px", type=int, default=24, help="curve pairs this close get --w-near x the push weight")
     ap.add_argument("--p-cross", type=float, default=0.25)
     ap.add_argument("--p-faint", type=float, default=0.15)
     ap.add_argument("--channels-last", type=int, default=1)
@@ -285,7 +286,7 @@ def main():
             out = model(x)
         fg, emb = out[0], out[1]
         loss, parts = N2.net2_loss(fg, emb, x.float(), inst, valid, pos_weight=a.pos_weight, w_hard=a.w_hard,
-                                   w_emb=a.w_emb, dv=a.dv, dd=a.dd, w_near=a.w_near)
+                                   w_emb=a.w_emb, dv=a.dv, dd=a.dd, w_near=a.w_near, near_px=a.near_px)
         if a.flux:
             lf = N2.flux_loss(out[2], rest[0], valid)
             loss = loss + a.w_flux * lf
