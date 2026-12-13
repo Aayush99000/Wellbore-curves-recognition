@@ -252,9 +252,10 @@ def cap_curves(curves, prob, max_curves=300, metric=None):
 
 # ---------------------------------------------------------------- labels / helpers for notebook 27
 
-def window_labels(curves, gt, zone):
+def window_labels(curves, gt, zone, with_f=False):
     """{(curve index, window): 1 if the metric's matching pairs that in-zone piece with a truth curve, else 0} for
-    every (curve, window) the metric sees (pieces >= 50 points in the zone, rule "piece")."""
+    every (curve, window) the metric sees (pieces >= 50 points in the zone, rule "piece").
+    `with_f`: also {(curve index, window): F of its matched pair (0 if unmatched)} and {window: truth curves}."""
     from . import data as D
     from .coincide import _F, _match
     from .evaluate import window_points
@@ -262,15 +263,126 @@ def window_labels(curves, gt, zone):
     zone = D.parse_zone(zone) if isinstance(zone, str) else zone
     cs = [to_parts(c) for c in curves]
     gw, pw = window_points(gt, zone), window_points(cs, zone)
-    out = {}
+    out, fv = {}, {}
     for w, P in pw.items():
         G = gw.get(w, [])
-        hit = set()
+        hit = {}
         if G:
             F, _ = _F(G, P)
-            hit = {P[p][0] for p in _match(F).values()}
+            hit = {P[p][0]: float(F[g, p]) for g, p in _match(F).items()}
         out.update({(k, w): int(k in hit) for k, _ in P})
+        fv.update({(k, w): hit.get(k, 0.0) for k, _ in P})
+    if with_f:
+        return out, fv, {w: len(G) for w, G in gw.items()}
     return out
+
+
+# ---------------------------------------------------------------- per-window selection (notebook 29)
+
+def band_pairs(curves, ik, width=WINDOW, tau=TAU, min_share=0.05):
+    """Overlap between candidates inside the same band: arrays (a, b, s) of row indices into `ik` (a list of
+    (curve index, band)) with s = share of row a's band points (1 px resampling) within `tau` px of row b's, for
+    pairs in one band with s >= `min_share`. Duplicates and fragments of one trace show up as large s."""
+    parts = {}
+    pts = []
+    for i, k in ik:
+        if i not in parts:
+            parts[i] = to_parts(curves[i]) if curves[i] and not isinstance(curves[i][0], np.ndarray) else curves[i]
+        pts.append(_points(clip_to_depth(parts[i], k * width, (k + 1) * width)))
+    by = {}
+    for r, (_, k) in enumerate(ik):
+        if len(pts[r]):
+            by.setdefault(k, []).append(r)
+    A, B, S = [], [], []
+    trees = {}
+    for rs in by.values():
+        if len(rs) < 2:
+            continue
+        lo = np.array([pts[r].min(0) for r in rs])
+        hi = np.array([pts[r].max(0) for r in rs])
+        near = ((lo[:, None] <= hi[None] + tau) & (lo[None] <= hi[:, None] + tau)).all(-1)
+        np.fill_diagonal(near, False)
+        for x, y in zip(*np.nonzero(near)):
+            a, b = rs[x], rs[y]
+            if b not in trees:
+                trees[b] = cKDTree(pts[b])
+            s = float((trees[b].query(pts[a], distance_upper_bound=tau + 1e-6)[0] <= tau).mean())
+            if s >= min_share:
+                A.append(a); B.append(b); S.append(s)
+    return np.array(A, np.int32), np.array(B, np.int32), np.array(S, np.float32)
+
+
+CTX = ["p1", "rank", "gap_max", "sum_p", "n_band", "cov_hi", "cov_lo", "covers_hi"]
+
+
+def context_features(k, P, pairs):
+    """Window-context features per row, given rows' bands `k` and first-stage P(match) `P`: P itself, its rank in the
+    band (0 = best), P - max P of the band, sum of P and number of candidates in the band, the largest share of the
+    row covered by a higher-P / lower-P candidate of the band, and the largest share of a higher-P candidate that the
+    row covers (from `band_pairs`)."""
+    k, P = np.asarray(k), np.asarray(P, float)
+    n = len(P)
+    out = np.zeros((n, len(CTX)))
+    out[:, 0] = P
+    if not n:
+        return out
+    order = np.lexsort((-P, k))
+    ks = k[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(ks)) + 1]
+    sizes = np.diff(np.r_[starts, n])
+    rank = np.arange(n) - np.repeat(starts, sizes)
+    out[order, 1] = rank
+    mx = np.maximum.reduceat(P[order], starts)
+    sm = np.add.reduceat(P[order], starts)
+    out[order, 2] = P[order] - np.repeat(mx, sizes)
+    out[order, 3] = np.repeat(sm, sizes)
+    out[order, 4] = np.repeat(sizes, sizes)
+    a, b, s = pairs
+    if len(a):
+        hi = P[b] > P[a]
+        np.maximum.at(out[:, 5], a[hi], s[hi])
+        np.maximum.at(out[:, 6], a[~hi], s[~hi])
+        # covers_hi of row r: largest share of a higher-P row q that lies near r -> pairs (a=q, b=r) with P[q] > P[r]
+        lo = P[a] > P[b]
+        np.maximum.at(out[:, 7], b[lo], s[lo])
+    return out
+
+
+def epq_keep(k, P, scale=1.0, add=0.0):
+    """Expected-score selection per band: with E[truth curves] ~ N = scale * sum(P) + add, keep the top m candidates
+    of the band (by P) that maximise sum(P of kept) / (N + m), the expected window score under
+    score = sum F / (0.5 * (truth + kept)). Sparse bands get a higher bar than crowded ones."""
+    k, P = np.asarray(k), np.asarray(P, float)
+    keep = np.zeros(len(P), bool)
+    if not len(P):
+        return keep
+    order = np.lexsort((-P, k))
+    ks = k[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(ks)) + 1]
+    ends = np.r_[starts[1:], len(P)]
+    for s0, e0 in zip(starts, ends):
+        p = P[order[s0:e0]]
+        cs = np.cumsum(p)
+        m = int(np.argmax(cs / (scale * cs[-1] + add + np.arange(1, len(p) + 1)))) + 1
+        keep[order[s0:s0 + m]] = True
+    return keep
+
+
+def proxy_score(wells, keep):
+    """Fast stand-in for the official score of a per-row keep mask, from the labelled rows: per window with truth,
+    sum F of kept matched rows / (0.5 * (truth curves + kept rows the metric sees)); mean over windows, then wells.
+    `wells`: {well: {"k", "y", "f", "ngt"}}, `keep`: {well: bool mask}. Ignores re-matching after drops."""
+    out = []
+    for w, r in wells.items():
+        k, y, f, m = np.asarray(r["k"]), np.asarray(r["y"]), np.asarray(r["f"]), np.asarray(keep[w], bool)
+        seen = (y >= 0) & m
+        sc = []
+        for win, ng in r["ngt"].items():
+            sel = seen & (k == win)
+            d = 0.5 * (ng + sel.sum())
+            sc.append(f[sel].sum() / d if d else 0.0)
+        out.append(np.mean(sc) if sc else np.nan)
+    return float(np.nanmean(out))
 
 
 def ranked_index(curves, prob, metric=None, **kw):
