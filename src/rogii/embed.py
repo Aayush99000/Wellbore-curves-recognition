@@ -407,3 +407,20 @@ def save_maps(path, prob, feats):
 def load_maps(path):
     z = np.load(path)
     return z["prob"], (z["y"], z["x"], z["e"])
+
+
+def fuse_maps(a, b, scale_a=1.0, scale_b=1.0, weight_a=0.5):
+    """Map-level ensemble of two models' maps (`load_maps` format, same image): probability = weighted mean of the
+    two; embeddings = both models' embeddings side by side, each times its scale, on the pixels both embed. With each
+    scale = 1 / that model's EMB_T, the graph's Euclidean chain distance is the root sum of squares of the two
+    models' distances in units of their own thresholds (both at their threshold -> sqrt(2))."""
+    (pa, (ya, xa, ea)), (pb, (yb, xb, eb)) = a, b
+    if pa.shape != pb.shape:
+        raise ValueError(f"maps of different shapes {pa.shape} vs {pb.shape}")
+    prob = np.round(weight_a * pa.astype(np.float32) + (1 - weight_a) * pb.astype(np.float32)).astype(np.uint8)
+    w = pa.shape[1]
+    ka = ya.astype(np.int64) * w + xa
+    kb = yb.astype(np.int64) * w + xb
+    key, ia, ib = np.intersect1d(ka, kb, assume_unique=True, return_indices=True)
+    e = np.hstack([ea[ia].astype(np.float32) * scale_a, eb[ib].astype(np.float32) * scale_b]).astype(np.float16)
+    return prob, ((key // w).astype(np.int32), (key % w).astype(np.int32), e)
