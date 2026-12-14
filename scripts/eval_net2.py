@@ -96,10 +96,12 @@ def maps_only(a, wells):
         if all(os.path.exists(o) for o in outs):
             continue
         t1 = time.time()
-        res = N2.embedding_maps2(net, D.load_image(D.train_image_path(w, "b12")), dev, band=a.band, halo=a.halo, flux=fl)
-        for o, (prob, (y, x, e)) in zip(outs, res):
+        cnt = getattr(net, "head_cnt", None) is not None        # v3: count classes saved as "c" (same pixels)
+        res = N2.embedding_maps2(net, D.load_image(D.train_image_path(w, "b12")), dev, band=a.band, halo=a.halo, flux=fl,
+                                 count=cnt)
+        for o, (prob, (y, x, e), *c) in zip(outs, res):
             np.savez_compressed(o + ".tmp.npz", prob=prob, y=y.astype(np.int32), x=x.astype(np.int32),
-                                e=e.astype(np.float16))
+                                e=e.astype(np.float16), **({"c": c[0]} if c else {}))
             os.replace(o + ".tmp.npz", o)
         gt.append(time.time() - t1)
         if (i + 1) % 10 == 0:

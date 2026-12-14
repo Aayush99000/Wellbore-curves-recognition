@@ -14,6 +14,11 @@ v2 (Kaggle): `torchrun --nproc_per_node 2 scripts/train_net2.py ...` trains data
 --batch per GPU; rank 0 validates and saves); --data takes several crop folders separated by commas (one per crop
 notebook); --flux adds the DeepFlux offset head (crops need the "center" part) with weight --w-flux; --grad-ckpt
 checkpoints the encoder stages (less memory); --init-from starts from another run's weights (not its optimizer).
+
+v3: --v3 --polys PREFIX adds the native-resolution refinement stage and the count head (curves within ~1.5 px) and
+trains on labels redrawn from the curves' polylines (`net2.curve_targets` / `v3_targets`: an embedding id on every
+ink pixel, a second push tier --w-near2 for centerlines within --near2-px); --init-from a v2 checkpoint copies its
+weights (a narrower embedding head goes into the first rows of the new one, `net2.adapt_state`).
 """
 import argparse
 import copy
@@ -78,6 +83,14 @@ def parse():
     ap.add_argument("--w-flux", type=float, default=0.5)
     ap.add_argument("--grad-ckpt", action="store_true", help="gradient checkpointing of the encoder stages")
     ap.add_argument("--init-from", default="", help="checkpoint whose (non-EMA) weights start a new run")
+    ap.add_argument("--v3", action="store_true", help="v3: native-resolution refinement + count head; labels from the "
+                    "curves' polylines (--polys)")
+    ap.add_argument("--polys", default="", help="prefix of net2.polys_write files (v3 labels)")
+    ap.add_argument("--w-cnt", type=float, default=0.5)
+    ap.add_argument("--w-near2", type=float, default=10.0)
+    ap.add_argument("--near2-px", type=int, default=4, help="curve pairs whose centerlines come this close (v3) get "
+                    "--w-near2 x the push weight")
+    ap.add_argument("--max-px", type=int, default=16384, help="embedding-loss pixels sampled per crop")
     return ap.parse_args()
 
 
@@ -100,7 +113,8 @@ def lr_factor(step, a):
 
 def make_loader(a, train, step, stage2, rank=0):
     h, b = (a.crop_h2, a.batch2) if stage2 else (a.crop_h, a.batch)
-    ds = N2.CropData("", train, h=h, w=a.crop_w, augment=True, p_cross=a.p_cross, p_faint=a.p_faint, flux=a.flux)
+    ds = N2.CropData("", train, h=h, w=a.crop_w, augment=True, p_cross=a.p_cross, p_faint=a.p_faint, flux=a.flux,
+                     polys=POLYS[0])
     g = torch.Generator().manual_seed(a.seed * 1_000_003 + step + 7919 * rank)
     n = max(1, a.steps - step) * b
     sampler = WeightedRandomSampler(torch.as_tensor(N2.sample_weights(train, crowd_share=a.crowd_share)), n,
@@ -114,6 +128,16 @@ def make_loader(a, train, step, stage2, rank=0):
                       worker_init_fn=init, persistent_workers=False, prefetch_factor=4)
 
 
+POLYS = [None]          # v3: net2.Polys, set in main before the loaders fork
+
+
+def unpack(rest, v3, flux):
+    """(eid, cnt, cid, flux target) from the extra batch tensors (None where absent)."""
+    if v3:
+        return rest[0], rest[1], rest[2], (rest[3] if flux else None)
+    return None, None, None, (rest[0] if flux else None)
+
+
 def to_dev(img, inst, valid, dev, cl, *rest):
     x = img.to(dev, non_blocking=True).permute(0, 3, 1, 2).float().div_(255)
     if cl:
@@ -123,17 +147,24 @@ def to_dev(img, inst, valid, dev, cl, *rest):
 
 
 @torch.no_grad()
-def validate(net, val_batches, dev, amp_dt, cl):
+def validate(net, val_batches, dev, amp_dt, cl, v3=False, flux=False):
     net.eval()
     tp = fp = fn = 0
     same, diff, near, fl = [], [], [], []
+    c_ok = c_n = c2_ok = c2_n = 0
     for batch in val_batches:
         x, inst, valid, *rest = to_dev(*batch[:3], dev, cl, *batch[3:])
         with torch.autocast("cuda", dtype=amp_dt):
             out = net(x)
-        fg, emb = out[0], out[1]
-        if rest and len(out) > 2:
-            t, o = rest[0], out[2].float() * N2.FLUX_R
+        fg, emb, off, cl_ = N2.split_out(net, out)
+        _, cnt_t, _, ft = unpack(rest, v3, flux)
+        if cl_ is not None and cnt_t is not None:
+            m = (inst > 0) & valid
+            pc, tc = cl_.float().argmax(1)[m], cnt_t.long().clamp(max=N2.CNT_MAX)[m]
+            c_ok += int((pc == tc).sum()); c_n += int(m.sum())
+            c2_ok += int(((pc >= 2) & (tc >= 2)).sum()); c2_n += int((tc >= 2).sum())
+        if ft is not None and off is not None:
+            t, o = ft, off.float() * N2.FLUX_R
             m = (t[:, 0] != N2.FLUX_NONE) & valid & (torch.sigmoid(fg[:, 0].float()) >= 0.5)
             if m.any():
                 fl.append(((o.permute(0, 2, 3, 1)[m] - t.float().permute(0, 2, 3, 1)[m]).norm(dim=1)).mean().item())
@@ -164,7 +195,8 @@ def validate(net, val_batches, dev, amp_dt, cl):
             "val_diff_min": float(np.median(diff)) if diff else np.nan,
             "val_near_min": float(np.median(near)) if near else np.nan,
             "val_near_lt05": float(np.mean(np.asarray(near) < 0.5)) if near else np.nan,
-            "val_flux_px": float(np.mean(fl)) if fl else np.nan}
+            "val_flux_px": float(np.mean(fl)) if fl else np.nan,
+            "val_cnt_acc": c_ok / c_n if c_n else np.nan, "val_cnt_rec2": c2_ok / c2_n if c2_n else np.nan}
 
 
 def save(path, net, ema, opt, scaler, step, cfg, a):
@@ -192,7 +224,7 @@ def main():
     torch.backends.cudnn.benchmark = True
     torch.manual_seed(a.seed)
     cfg = {"backbone": a.backbone, "emb_dim": a.emb_dim, "chroma": not a.no_chroma, "gru": not a.no_gru,
-           "flux": bool(a.flux)}
+           "flux": bool(a.flux), "refine": bool(a.v3), "count": bool(a.v3)}
     last = os.path.join(a.out, "last.pt")
     ck = torch.load(last, map_location="cpu", weights_only=False) if a.resume and os.path.exists(last) else None
     init = None
@@ -205,7 +237,7 @@ def main():
         dist.barrier()
     if init is not None:
         sd = init.get("model") or init["ema"]
-        miss = net.load_state_dict({k: v.float() for k, v in sd.items()}, strict=False)
+        miss = net.load_state_dict(N2.adapt_state(sd, net), strict=False)
         if main0:
             print(f"init from {a.init_from} (step {init.get('step')}): {miss}", flush=True)
         del init
@@ -235,6 +267,10 @@ def main():
         cfg = ck["cfg"]
         del ck
     a.flux = bool(cfg.get("flux", False))
+    v3 = bool(cfg.get("count", False))
+    if v3:
+        assert a.polys, "v3 needs --polys"
+        POLYS[0] = N2.Polys(a.polys)
     model = torch.nn.parallel.DistributedDataParallel(net, device_ids=[local]) if world > 1 else net
     if main0:
         print(f"device {torch.cuda.get_device_name(0)} x {world} cap {cap} amp {amp_dt} | params "
@@ -250,7 +286,7 @@ def main():
         print(f"crops: train {len(train)} from {train['id'].nunique()} wells (>= 6 curves: "
               f"{(train['n_inst'] >= 6).mean():.3f}), val {len(val)} from {val['id'].nunique()} wells", flush=True)
         vsel = val.sample(min(a.val_crops, len(val)), random_state=0).reset_index(drop=True)
-        vds = N2.CropData("", vsel, h=a.crop_h, w=a.crop_w, augment=False, flux=a.flux)
+        vds = N2.CropData("", vsel, h=a.crop_h, w=a.crop_w, augment=False, flux=a.flux, polys=POLYS[0])
         val_batches = list(DataLoader(vds, batch_size=4, num_workers=2))
 
     stage2 = bool(a.stage2_from) and step >= a.stage2_from
@@ -284,13 +320,20 @@ def main():
             g["lr"] = g["base_lr"] * f
         with torch.autocast("cuda", dtype=amp_dt):
             out = model(x)
-        fg, emb = out[0], out[1]
+        fg, emb, off, cl_ = N2.split_out(net, out)
+        eid, cnt_t, cid, ft = unpack(rest, v3, a.flux)
+        kw = dict(eid=eid, cid=cid, w_near2=a.w_near2, near2_px=a.near2_px) if v3 else {}
         loss, parts = N2.net2_loss(fg, emb, x.float(), inst, valid, pos_weight=a.pos_weight, w_hard=a.w_hard,
-                                   w_emb=a.w_emb, dv=a.dv, dd=a.dd, w_near=a.w_near, near_px=a.near_px)
+                                   w_emb=a.w_emb, dv=a.dv, dd=a.dd, w_near=a.w_near, near_px=a.near_px,
+                                   max_px=a.max_px, **kw)
         if a.flux:
-            lf = N2.flux_loss(out[2], rest[0], valid)
+            lf = N2.flux_loss(off, ft, valid)
             loss = loss + a.w_flux * lf
             parts["flux"] = float(lf.detach())
+        if v3:
+            lc = N2.count_loss(cl_, cnt_t, inst, valid)
+            loss = loss + a.w_cnt * lc
+            parts["cnt"] = float(lc.detach())
         if agree(not torch.isfinite(loss)):
             if main0:
                 print(f"step {step}: non-finite loss {parts}, batch skipped", flush=True)
@@ -335,7 +378,7 @@ def main():
                    "s_per_step": dt / n_acc, "data_s": t_data / n_acc,
                    "mem_gb": torch.cuda.max_memory_allocated() / 2**30, "minutes": (time.time() - t_start) / 60}
             if step % a.val_every == 0 or step == a.steps:
-                row.update(validate(ema, val_batches, dev, amp_dt, a.channels_last))
+                row.update(validate(ema, val_batches, dev, amp_dt, a.channels_last, v3, a.flux))
             pd.DataFrame([row]).to_csv(log_p, mode="a", header=not os.path.exists(log_p), index=False)
             print(" ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in row.items()), flush=True)
         if step % a.log_every == 0:
