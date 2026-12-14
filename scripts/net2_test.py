@@ -73,7 +73,8 @@ def sections_job(args):
         except ImportError:
             metric = None
         with threadpool_limits(1):
-            cs, n = SC.section_job(prob, feats, params, _CARD, metric)
+            cs, n = (select_curves(prob, feats, params, _CARD, metric) if _CARD.get("select")
+                     else SC.section_job(prob, feats, params, _CARD, metric))
         parts = [SC.to_parts(c) for c in cs]
         js = D.curves_to_json(parts)
         if S.check_curves_json(js):
@@ -81,6 +82,47 @@ def sections_job(args):
         return {"json": js, "keys": None, "X": None, "n_cand": n}, time.time() - t0, None
     except Exception as ex:  # noqa: BLE001
         return None, time.time() - t0, repr(ex)[:300]
+
+
+def load_card(path, select=False):
+    """Window model of sections_hpc.py's card.pkl. `select`: its best variant, which may be a per-window selection
+    family of `--select` (notebook 29) on top of the all-candidates refit average: then the card also carries
+    {"select": (family, param), "ctx": context model or None}."""
+    from rogii import sections as SC
+    card = pickle.load(open(path, "rb"))
+    best = card["best"]
+    fams = (card.get("select") or {}).get("families", {})
+    ref = [n for n, r in card["refit"].items() if r["src"] == "S" and r["pool"] == "all" and r["model"]["kind"] == "avg"]
+    if not select or best not in fams:                 # the best refit variant (the refit average if best is a select)
+        return SC.load_window_card(path, best if best in card["refit"] else ref[0])
+    assert len(ref) == 1, ref
+    out = SC.load_window_card(path, ref[0])
+    f = fams[best]
+    out.update(select=(f["family"], f["param"]), ctx=card["select"]["model"] if f["family"].endswith("p2") else None,
+               name=best, base=ref[0])
+    return out
+
+
+def select_curves(prob, feats, params, card, metric=None, max_curves=300):
+    """One well: sections + window features + refit average P(match) (all candidates), then the per-window
+    selection of sections_hpc.py's select stage (`card["select"]` = (family, param): "thr p1/p2" keeps P >= param,
+    "epq p1/p2" = `sections.epq_keep`; p2 = the context model on window + band-context features), the dropped
+    (curve, band) rows cut out and the 300-curve cap -> (curves, number of candidates)."""
+    from rogii import sections as SC
+    cs = SC.section_curves(prob, feats, params, guard=True)
+    rows = SC.window_features(cs, prob, metric)
+    X = np.array([r[2] for r in rows], np.float32).reshape(-1, 16)
+    k = np.array([r[1] for r in rows], np.int32)
+    P = SC.refit_proba(card["model"], X)
+    fam, g = card["select"]
+    if fam.endswith("p2"):
+        pairs = SC.band_pairs(cs, [(r[0], r[1]) for r in rows])
+        XC = np.hstack([X, SC.context_features(k, P, pairs)]).astype(np.float32)
+        P = card["ctx"].predict_proba(XC)[:, 1] if len(XC) else np.zeros(0)
+    keep = SC.epq_keep(k, P, *g) if fam.startswith("epq") else P >= g
+    rej = [(int(r[0]), int(r[1])) for r, m in zip(rows, keep) if not m]
+    out = SC.drop_windows(cs, rej) if rej else cs
+    return (SC.cap_curves(out, prob, max_curves, metric) if len(out) > max_curves else out), len(cs)
 
 
 def merge(files, out_path):
@@ -91,7 +133,7 @@ def merge(files, out_path):
         out["EMB"].update(d["EMB"])
         out["COPYF"].update(d.get("COPYF", {}))
         out.setdefault("n_cand", {}).update(d.get("n_cand", {}))
-        out["sections"] = d.get("sections")
+        out["sections"], out["select"] = d.get("sections"), d.get("select")
         out["errors"].update({w: e for w, e in d["errors"].items() if w not in d["EMB"]})
     out["errors"] = {w: e for w, e in out["errors"].items() if w not in out["EMB"]}
     if not out["COPYF"]:
@@ -119,16 +161,23 @@ def main():
     ap.add_argument("--no-copies", action="store_true", help="skip the copy candidates (COPYF)")
     ap.add_argument("--sections", default="", help="card.pkl of scripts/sections_hpc.py: depth-local sections + "
                     "its refit window classifier instead of graph + ranked filter (implies --no-copies)")
+    ap.add_argument("--select", action="store_true", help="with --sections: the card's best variant even when it is a "
+                    "per-window selection family (sections_hpc.py --select)")
+    ap.add_argument("--kaggle", action="store_true", help="test wells, sample_submission and metric.py from the "
+                    "competition input (rogii.data) instead of --test")
     a = ap.parse_args()
     if a.merge:
         return merge(a.merge.split(","), a.out)
 
-    metric_py = glob.glob(os.path.join(a.test, "**", "metric.py"), recursive=True)
+    if a.kaggle:
+        metric_py, paths, ss = [D.find("metric.py")], D.test_image_paths(), [D.find("sample_submission.csv")]
+    else:
+        metric_py = glob.glob(os.path.join(a.test, "**", "metric.py"), recursive=True)
+        paths = {os.path.basename(p)[:-4]: p for p in glob.glob(os.path.join(a.test, "**", "*.tif"), recursive=True)}
+        ss = glob.glob(os.path.join(a.test, "**", "sample_submission.csv"), recursive=True)
     if metric_py:
         sys.path.insert(0, os.path.dirname(metric_py[0]))
         import metric  # noqa: F401  (workers inherit it; ranked_filter uses metric._sample)
-    paths = {os.path.basename(p)[:-4]: p for p in glob.glob(os.path.join(a.test, "**", "*.tif"), recursive=True)}
-    ss = glob.glob(os.path.join(a.test, "**", "sample_submission.csv"), recursive=True)
     ids = list(pd.read_csv(ss[0], dtype={"id": str})["id"]) if ss else sorted(paths)
     k, n = map(int, a.shard.split("/"))
     ids = ids[k::n]
@@ -137,14 +186,14 @@ def main():
     job = trace_copy_job
     if a.sections:
         from rogii import sections as SC
-        _CARD.update(SC.load_window_card(a.sections))
+        _CARD.update(load_card(a.sections, a.select))
         params = {"THR": a.thr, **_CARD["params"]}
         job = sections_job
         print(f"sections: window model {_CARD['model']['kind']} threshold {_CARD['threshold']} pool {_CARD['pool']}, "
-              f"graph {params}", flush=True)
+              f"select {_CARD.get('select')} ({_CARD.get('name')}), graph {params}", flush=True)
     done = pickle.load(open(a.out, "rb")) if os.path.exists(a.out) else {"EMB": {}, "COPYF": {}}
     out = {"EMB": dict(done["EMB"]), "key": (a.thr, a.cut), "params": params, "ckpt": a.ckpt, "errors": {},
-           "sections": a.sections or None, "n_cand": dict(done.get("n_cand", {}))}
+           "sections": a.sections or None, "select": _CARD.get("name"), "n_cand": dict(done.get("n_cand", {}))}
     if copies:
         out["COPYF"] = dict(done.get("COPYF", {}))
         out["EMB"] = {w: js for w, js in out["EMB"].items() if w in out["COPYF"]}
