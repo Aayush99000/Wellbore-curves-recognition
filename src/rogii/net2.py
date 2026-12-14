@@ -292,7 +292,7 @@ class Polys:
 def curve_targets(curves, y0, x0, h, w, margin=8):
     """For the window (y0, x0, h, w) in well coordinates: uint16 `cid` (h, w), the 1-px centerlines of the curves
     (curve k -> k + 1; later curves drawn over earlier ones), and uint8 `cnt` (h, w), the number of curves whose
-    centerline passes within ~1.5 px of the pixel (each curve drawn 3 px wide once and added)."""
+    centerline passes within ~1.5 px of the pixel (each curve's 1-px line dilated by 3 x 3, added)."""
     cid = np.zeros((h, w), np.uint16)
     cnt = np.zeros((h, w), np.uint8)
     for k, pieces in enumerate(curves):
@@ -318,9 +318,9 @@ def curve_targets(curves, y0, x0, h, w, margin=8):
         if yb <= ya or xb <= xa:
             continue
         sub = np.zeros((yb - ya, xb - xa), np.uint8)
-        cv2.polylines(sub, [(q - [xa, ya]).astype(np.int32).reshape(-1, 1, 2) for q in pts], False, 1, thickness=3,
+        cv2.polylines(sub, [(q - [xa, ya]).astype(np.int32).reshape(-1, 1, 2) for q in pts], False, 1, thickness=1,
                       lineType=cv2.LINE_8)
-        cnt[ya:yb, xa:xb] += sub
+        cnt[ya:yb, xa:xb] += cv2.dilate(sub, np.ones((3, 3), np.uint8))   # (cv2 thickness=3 draws +-2 px, not +-1)
     return cid, cnt
 
 
