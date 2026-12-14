@@ -676,7 +676,13 @@ if nn is not None:
             full = [x, x.amax(1, keepdim=True) - x.amin(1, keepdim=True)] if self.chroma else [x]
             d = self.up1(torch.cat([up(d, x), *full], 1))
             if self.refine is not None:
-                d = d + self.refine_out(self.refine(torch.cat([d, *full, colour_feats(x).to(d.dtype)], 1)))
+                r_in = torch.cat([d, *full, colour_feats(x).to(d.dtype)], 1)
+                if torch.is_grad_enabled():           # full-resolution 96-ch activations (fp32 GroupNorm): recompute
+                    from torch.utils.checkpoint import checkpoint
+                    r = checkpoint(self.refine, r_in, use_reentrant=False)
+                else:
+                    r = self.refine(r_in)
+                d = d + self.refine_out(r)
             out = (self.head_fg(d), F.normalize(self.head_emb(d).float(), dim=1, eps=1e-6))
             if self.head_off is not None:
                 out = out + (self.head_off(d),)
