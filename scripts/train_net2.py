@@ -27,6 +27,7 @@ import os
 import sys
 import time
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")   # validation crops fragment the cache
 import numpy as np
 import pandas as pd
 import torch
@@ -379,6 +380,7 @@ def main():
                    "mem_gb": torch.cuda.max_memory_allocated() / 2**30, "minutes": (time.time() - t_start) / 60}
             if step % a.val_every == 0 or step == a.steps:
                 row.update(validate(ema, val_batches, dev, amp_dt, a.channels_last, v3, a.flux))
+                torch.cuda.empty_cache()
             pd.DataFrame([row]).to_csv(log_p, mode="a", header=not os.path.exists(log_p), index=False)
             print(" ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in row.items()), flush=True)
         if step % a.log_every == 0:
