@@ -610,15 +610,18 @@ if nn is not None:
             return self.block(x)
 
     class ResBlock(nn.Module):
+        """Pre-activation residual block without normalisation (full resolution: fp16 under autocast; GroupNorm
+        would run in fp32), its last convolution zero-initialised (starts as the identity)."""
+
         def __init__(self, ch, dil=1):
             super().__init__()
-            self.block = nn.Sequential(
-                nn.Conv2d(ch, ch, 3, padding=dil, dilation=dil, bias=False), nn.GroupNorm(16, ch), nn.SiLU(inplace=True),
-                nn.Conv2d(ch, ch, 3, padding=1, bias=False), nn.GroupNorm(16, ch))
-            self.act = nn.SiLU(inplace=True)
+            self.block = nn.Sequential(nn.SiLU(), nn.Conv2d(ch, ch, 3, padding=dil, dilation=dil), nn.SiLU(),
+                                       nn.Conv2d(ch, ch, 3, padding=1))
+            nn.init.zeros_(self.block[3].weight)
+            nn.init.zeros_(self.block[3].bias)
 
         def forward(self, x):
-            return self.act(x + self.block(x))
+            return x + self.block(x)
 
     def colour_feats(x):
         """(B, 3, H, W) RGB 0..1 -> saturation-weighted hue (s cos h, s sin h) and HSV saturation (B, 3, H, W)."""
@@ -656,8 +659,8 @@ if nn is not None:
             self.head_off = nn.Conv2d(64, 2, 1) if flux else None   # DeepFlux offset (dy, dx) / FLUX_R
             self.refine = None
             if refine:                     # v3: native-resolution refinement, residual, zero-initialised output
-                self.refine = nn.Sequential(nn.Conv2d(64 + 3 + int(chroma) + 3, 96, 1, bias=False), nn.GroupNorm(16, 96),
-                                            nn.SiLU(inplace=True), ResBlock(96, 1), ResBlock(96, 2))
+                self.refine = nn.ModuleList([nn.Conv2d(64 + 3 + int(chroma) + 3, 96, 1), ResBlock(96, 1),
+                                             ResBlock(96, 2), nn.SiLU()])
                 self.refine_out = nn.Conv2d(96, 64, 1)
                 nn.init.zeros_(self.refine_out.weight)
                 nn.init.zeros_(self.refine_out.bias)
@@ -676,13 +679,14 @@ if nn is not None:
             full = [x, x.amax(1, keepdim=True) - x.amin(1, keepdim=True)] if self.chroma else [x]
             d = self.up1(torch.cat([up(d, x), *full], 1))
             if self.refine is not None:
-                r_in = torch.cat([d, *full, colour_feats(x).to(d.dtype)], 1)
-                if torch.is_grad_enabled():           # full-resolution 96-ch activations (fp32 GroupNorm): recompute
-                    from torch.utils.checkpoint import checkpoint
-                    r = checkpoint(self.refine, r_in, use_reentrant=False)
-                else:
-                    r = self.refine(r_in)
-                d = d + self.refine_out(r)
+                r = self.refine[0](torch.cat([d, *full, colour_feats(x).to(d.dtype)], 1))
+                for blk in self.refine[1:3]:          # full-resolution 96-ch activations: recompute per block
+                    if torch.is_grad_enabled():
+                        from torch.utils.checkpoint import checkpoint
+                        r = checkpoint(blk, r, use_reentrant=False)
+                    else:
+                        r = blk(r)
+                d = d + self.refine_out(self.refine[3](r))
             out = (self.head_fg(d), F.normalize(self.head_emb(d).float(), dim=1, eps=1e-6))
             if self.head_off is not None:
                 out = out + (self.head_off(d),)
