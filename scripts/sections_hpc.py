@@ -12,6 +12,11 @@ average, cross-fitted by well on the tuning wells, threshold by the tuning wells
 (notebook 21 curves + copies) and the plain graph / the best variant.
 
 Outputs in --out: scores.csv, window_table.parquet, curves.pkl ({variant: {well: JSON}}, tune / hold lists), card.pkl.
+
+`eval_wells.json` may add {"report": {name: [wells]}}: extra sets scored for every variant (e.g. the old 40-well
+holdout inside a bigger one). `--cache` shares the per-well stage between runs with different splits. Without
+--ours / --router the routing step is skipped. The official metric runs in --procs chunks (mean of well scores,
+weighted by chunk size; checked once against one call).
 """
 import argparse
 import json
@@ -40,9 +45,10 @@ def parse():
     ap.add_argument("--metric-dir", required=True)
     ap.add_argument("--emb-t", type=float, default=None)
     ap.add_argument("--gap-emb-t", type=float, default=None)
-    ap.add_argument("--ours", required=True, help="dir with traced_21.pkl and coincide.pkl (notebook 21)")
-    ap.add_argument("--router", required=True, help="router_23.pkl")
+    ap.add_argument("--ours", default="", help="dir with traced_21.pkl and coincide.pkl (notebook 21); '' = no routing")
+    ap.add_argument("--router", default="", help="router_23.pkl")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--cache", default="", help="per-well stage cache (default --out/wells.pkl)")
     ap.add_argument("--procs", type=int, default=os.cpu_count())
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--thrs", default="0.2,0.3,0.4,0.5,0.6")
@@ -113,6 +119,15 @@ def build(args):
         with threadpool_limits(1):
             cs = SC.cap_curves(cs, EM.load_maps(os.path.join(G["maps"], f"{w}.npz"))[0], 300, metric)
     return w, ser_plain([SC.to_parts(c) for c in cs])
+
+
+def score_job(args):
+    "metric.score on one chunk of wells -> (score, number of wells)"
+    import metric
+    ids, sub = args
+    v = G["b12"].loc[ids, ["curves", "zone"]].reset_index()
+    v["Usage"] = "Public"
+    return metric.score(v, pd.DataFrame({"id": ids, "curves": [sub[w] for w in ids]}), "id"), len(ids)
 
 
 def rows_job(args):
@@ -221,28 +236,34 @@ def main():
     if a.limit:
         TUNE, HOLD = TUNE[:a.limit], HOLD[:a.limit]
     SETS = {"tune": TUNE, "hold": HOLD}
+    for name, ids in ev.get("report", {}).items():     # extra sets, scored only (e.g. the old holdout)
+        ids = [w for w in ids if w in set(TUNE + HOLD)]
+        if ids:
+            SETS[name] = ids
     wells = TUNE + HOLD
     b12 = pd.read_csv(os.path.join(a.data, "train_curves_b12.csv")).set_index("id")
     params = {k: v for k, v in (("EMB_T", a.emb_t), ("GAP_EMB_T", a.gap_emb_t)) if v is not None}
     G.update(b12=b12, maps=a.maps, params=params, select=a.select)
-    print(f"maps {a.maps} | graph params {params} | tune {len(TUNE)} hold {len(HOLD)} | procs {a.procs}", flush=True)
+    print(f"maps {a.maps} | graph params {params} | " + " ".join(f"{s} {len(v)}" for s, v in SETS.items()) +
+          f" | procs {a.procs}", flush=True)
 
-    t21 = pickle.load(open(os.path.join(a.ours, "traced_21.pkl"), "rb"))["R"]
-    copy21 = pickle.load(open(os.path.join(a.ours, "coincide.pkl"), "rb"))
-    OURS = {}
-    for w in wells:
-        r = t21.get(("b12", w))
-        OURS[w] = "[]" if r is None else S.to_json(r["curves"] + CO.copies(r["curves"], CO.pick_copies(r["keys"], r["X"], copy21)))
-    del t21
-    router = pickle.load(open(a.router, "rb"))
-
-    def sol(ids):
-        v = b12.loc[ids, ["curves", "zone"]].reset_index()
-        v["Usage"] = "Public"
-        return v
+    OURS, router = {}, None
+    if a.ours and a.router:
+        t21 = pickle.load(open(os.path.join(a.ours, "traced_21.pkl"), "rb"))["R"]
+        copy21 = pickle.load(open(os.path.join(a.ours, "coincide.pkl"), "rb"))
+        for w in wells:
+            r = t21.get(("b12", w))
+            OURS[w] = "[]" if r is None else S.to_json(r["curves"] + CO.copies(r["curves"], CO.pick_copies(r["keys"], r["X"], copy21)))
+        del t21
+        router = pickle.load(open(a.router, "rb"))
 
     def official(ids, js):
-        return metric.score(sol(ids), pd.DataFrame({"id": ids, "curves": [js[w] for w in ids]}), "id")
+        n = max(1, min(a.procs, len(ids) // 4))
+        chunks = [list(c) for c in np.array_split(np.array(ids, dtype=object), n) if len(c)]
+        if n == 1:
+            return score_job((list(ids), js))[0]
+        got = pmap(score_job, [(c, {w: js[w] for w in c}) for c in chunks], a.procs)
+        return float(sum(s * k for s, k in got) / sum(k for _, k in got))
 
     scores, CURVES = {}, {}
 
@@ -250,11 +271,11 @@ def main():
         scores[name] = {s: official(SETS[s], js) for s in SETS}
         scores[name]["note"] = note
         CURVES[name] = js
-        print(f"{name:62s} tune {scores[name]['tune']:.4f} hold {scores[name]['hold']:.4f} {note}", flush=True)
+        print(f"{name:62s} " + " ".join(f"{s} {scores[name][s]:.4f}" for s in SETS) + f" {note}", flush=True)
 
     # 1. candidates, features, labels
     t0 = time.time()
-    cache = os.path.join(a.out, "wells.pkl")              # the per-well stage, so a time-limited job can resume
+    cache = a.cache or os.path.join(a.out, "wells.pkl")    # the per-well stage, so a time-limited job can resume
     R = pickle.load(open(cache, "rb")) if os.path.exists(cache) else {}
     todo = [w for w in wells if R.get(w) is None]
     print(f"cached wells {len(wells) - len(todo)}, to do {len(todo)}", flush=True)
@@ -299,7 +320,10 @@ def main():
     WM = SC.window_model()
     PUB = {src: {w: SC.window_proba(R[w][src]["X"], WM) if len(R[w][src]["X"]) else np.zeros(0) for w in wells}
            for src in ("G", "S")}
-    report("graph + ranked", {w: R[w]["base"] for w in wells})
+    js0 = {w: R[w]["base"] for w in wells}
+    one = score_job((list(TUNE), js0))[0]
+    report("graph + ranked", js0)
+    print(f"  official metric in chunks vs one call on tune: {scores['graph + ranked']['tune']:.6f} vs {one:.6f}", flush=True)
     VAR = {}
     for name, args in (("guard + ranked", ("G", "rank")),
                        ("sections + ranked", ("S", "rank")),
@@ -377,8 +401,8 @@ def main():
     cand = [k for k in scores if k != "graph + ranked"]
     best = max(cand, key=lambda k: scores[k]["tune"])
     print(f"best by tune: {best}  tune {scores[best]['tune']:.4f} hold {scores[best]['hold']:.4f}", flush=True)
-    for name, b_js in (("routed: router 23, ours vs graph + ranked", CURVES["graph + ranked"]),
-                       ("routed: router 23, ours vs best", CURVES[best])):
+    for name, b_js in ((("routed: router 23, ours vs graph + ranked", CURVES["graph + ranked"]),
+                        ("routed: router 23, ours vs best", CURVES[best])) if router is not None else ()):
         rows = dict(pmap(rows_job, [(w, OURS[w], b_js[w]) for w in wells], a.procs, chunksize=2))
         with threadpool_limits(1):
             dec = {w: RT.decide(router, pd.DataFrame(X, columns=RT.FEATURES)) if len(ws) else np.zeros(0, bool)
