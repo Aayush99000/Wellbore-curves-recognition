@@ -279,13 +279,16 @@ def main():
     R = pickle.load(open(cache, "rb")) if os.path.exists(cache) else {}
     todo = [w for w in wells if R.get(w) is None]
     print(f"cached wells {len(wells) - len(todo)}, to do {len(todo)}", flush=True)
+    last = time.time()
     with mp.get_context("fork").Pool(a.procs, maxtasksperchild=4) as pool:
         for i, (w, r) in enumerate(pool.imap_unordered(well_job, todo)):
             R[w] = r
             if (i + 1) % 8 == 0 or i + 1 == len(todo):
+                print(f"  {i + 1} of {len(todo)} wells ({time.time() - t0:.0f} s)", flush=True)
+            if time.time() - last > 900 or i + 1 == len(todo):    # save every 15 min (the cache grows with the wells)
                 pickle.dump(R, open(cache + ".tmp", "wb"))
                 os.replace(cache + ".tmp", cache)
-                print(f"  {i + 1} of {len(todo)} wells ({time.time() - t0:.0f} s)", flush=True)
+                last = time.time()
     R = {w: R[w] for w in wells}
     bad = [w for w, r in R.items() if r is None]
     print(f"{len(wells)} wells in {time.time() - t0:.0f} s; failed {bad}", flush=True)
