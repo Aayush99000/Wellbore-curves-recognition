@@ -64,4 +64,4 @@ The notebooks import from `src/rogii/`. On Kaggle they clone this repository; lo
 
 ## Acknowledgements
 
-`src/rogii/vendor/` holds third-party files under the Apache License 2.0: Simon Makumi's U-Net + pixel-embedding graph and Aeterna Data AI/ML Research's ranked pruning and window filters (see the README there). net2's architecture follows Aeterna's design. The first baseline was the competition host's U-Net notebook.
+`src/rogii/vendor/` holds third-party files under the Apache License 2.0: Simon Makumi's U-Net + pixel-embedding graph and Aeterna Data AI/ML Research's ranked pruning and window filters (see the README there). net2's architecture follows Aeterna's design. The first baseline followed the public notebook [rogii-baseline-unet-2gpu-local](https://www.kaggle.com/code/asimandia/rogii-baseline-unet-2gpu-local) (U-Net, skeleton and curve linking).
