@@ -14,6 +14,12 @@ Steps (each skips work already done, so a job can be resubmitted):
             zone (PNG); more crops for wells with more curves, half of the ink-centred crops in crowded windows
 
     python scripts/prep_net2.py --root /scratch/.../rogii_m/data --steps csv,pick,eval,download,crops
+
+Kaggle (v2): `--kaggle` reads the curves CSVs, scans and masks of the attached dataset (rogii.data.find under
+/kaggle/input) instead of --root; `--part k/n` cuts only every n-th well (from k) of wells.csv, so n notebooks cut the
+crops in parallel; `--center` stores the annotated polylines with each crop (DeepFlux targets, net2 --flux).
+
+    python scripts/prep_net2.py --kaggle --root /kaggle/working --steps pick,crops --wells-per-batch 230 --center
 """
 import argparse
 import json
@@ -31,7 +37,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-from rogii import net2 as N2  # noqa: E402
+from rogii import data as D, net2 as N2  # noqa: E402
 
 DATASET = "asimandia/rogii-wellbore-train"
 BATCHES = [f"b{i:02d}" for i in range(1, 12)]
@@ -83,15 +89,21 @@ def step_csv(a):
             print(f"  {rel}: {'ok' if ok else 'FAILED'} {msg if not ok else ''}", flush=True)
 
 
+def curves_csv(a, b, **kw):
+    path = D.find(f"train_curves_{b}.csv") if a.kaggle else os.path.join(a.root, f"train_curves_{b}.csv")
+    return pd.read_csv(path, dtype={"id": str}, **kw)
+
+
 def step_pick(a):
     rng = np.random.default_rng(a.seed)
     rows = []
     for b in BATCHES:
-        z = pd.read_csv(os.path.join(a.root, f"train_curves_{b}.csv"), usecols=["id", "zone"], dtype={"id": str})
+        z = curves_csv(a, b, usecols=["id", "zone"])
         z = z[z["zone"].map(lambda s: len(json.loads(s)) > 0)]
         sel = rng.permutation(len(z))[:a.wells_per_batch + a.val_per_batch]
         for j, k in enumerate(sel):
             rows.append({"id": z["id"].iloc[k], "batch": b, "split": "val" if j < a.val_per_batch else "train"})
+        print(f"  {b}: {len(z)} wells with a zone, picked {len(sel)}", flush=True)
     w = pd.DataFrame(rows)
     w.to_csv(os.path.join(a.root, "wells.csv"), index=False)
     print(f"  picked {len(w)} wells: {w['split'].value_counts().to_dict()}", flush=True)
@@ -145,29 +157,44 @@ def step_download(a):
 def _crops_job(args):
     wid, batch, root, kw = args
     try:
-        img_p = os.path.join(root, f"train_images_{batch}/{wid}.tif")
-        msk_p = os.path.join(root, f"train_masks_{batch}/{wid}.png")
+        if root is None:                                   # Kaggle: the attached dataset
+            img_p, msk_p = D.train_image_path(wid, batch), D.train_mask_path(wid, batch)
+        else:
+            img_p = os.path.join(root, f"train_images_{batch}/{wid}.tif")
+            msk_p = os.path.join(root, f"train_masks_{batch}/{wid}.png")
         if not (os.path.exists(img_p) and os.path.exists(msk_p)):
             return wid, batch, None, "missing files"
-        return wid, batch, N2.well_crops(img_p, msk_p, kw["zone"], seed=kw["seed"], h=kw["h"], w=kw["w"]), None
+        return wid, batch, N2.well_crops(img_p, msk_p, kw["zone"], seed=kw["seed"], h=kw["h"], w=kw["w"],
+                                         n_min=kw["n_min"], n_max=kw["n_max"], per_curve=kw["per_curve"],
+                                         curves=kw.get("curves")), None
     except Exception as ex:  # noqa: BLE001
         return wid, batch, None, repr(ex)[:300]
 
 
 def step_crops(a):
     w = pd.read_csv(os.path.join(a.root, "wells.csv"), dtype={"id": str})
-    zones = {}
+    if a.part:
+        k, n = map(int, a.part.split("/"))
+        w = w.iloc[k::n].reset_index(drop=True)
+    zones, curves = {}, {}
+    keep = set(w["id"])
     for b in sorted(set(w["batch"])):
-        z = pd.read_csv(os.path.join(a.root, f"train_curves_{b}.csv"), usecols=["id", "zone"], dtype={"id": str})
+        z = curves_csv(a, b, usecols=["id", "zone", "curves"] if a.center else ["id", "zone"])
+        z = z[z["id"].isin(keep)]
         zones.update(dict(zip(z["id"], z["zone"])))
-    out = os.path.join(a.root, "crops")
+        if a.center:
+            curves.update(dict(zip(z["id"], z["curves"])))
+    out = a.crops_out or os.path.join(a.root, "crops")
     os.makedirs(out, exist_ok=True)
     index_p = os.path.join(out, "index.csv")
     done = set(pd.read_csv(index_p, dtype={"id": str})["id"]) if os.path.exists(index_p) else set()
-    jobs = [(i, b, a.root, {"zone": zones[i], "seed": a.seed + k, "h": a.crop_h, "w": a.crop_w})
-            for k, (i, b) in enumerate(zip(w["id"], w["batch"])) if i not in done]
+    seeds = {i: a.seed + k for k, i in enumerate(pd.read_csv(os.path.join(a.root, "wells.csv"), dtype={"id": str})["id"])}
+    jobs = [(i, b, None if a.kaggle else a.root,
+             {"zone": zones[i], "seed": seeds[i], "h": a.crop_h, "w": a.crop_w, "n_min": a.n_min, "n_max": a.n_max,
+              "per_curve": a.per_curve, "curves": curves.get(i)})
+            for i, b in zip(w["id"], w["batch"]) if i not in done]
     print(f"  wells {len(w)}, already cut {len(done)}, to cut {len(jobs)}", flush=True)
-    writer = N2.ShardWriter(out, prefix=f"s{int(time.time())}", index_path=index_p)
+    writer = N2.ShardWriter(out, prefix=f"s{int(time.time())}", index_path=index_p, shard_bytes=a.shard_bytes)
     t0, errs = time.time(), []
     split = dict(zip(w["id"], w["split"]))
     with mp.get_context("fork").Pool(a.procs, maxtasksperchild=8) as pool:
@@ -181,6 +208,10 @@ def step_crops(a):
             if (k + 1) % 50 == 0:
                 print(f"  {k + 1}/{len(jobs)} wells, {writer.n} crops, {writer.bytes / 1e9:.2f} GB, "
                       f"{time.time() - t0:.0f} s", flush=True)
+            if a.max_minutes and (time.time() - t0) / 60 >= a.max_minutes:
+                print(f"  time limit after {k + 1} wells", flush=True)
+                pool.terminate()
+                break
     writer.close()
     print(f"  crops done: {writer.n} new crops, {writer.bytes / 1e9:.2f} GB, errors {len(errs)} {errs[:3]}", flush=True)
 
@@ -197,6 +228,15 @@ def main():
     ap.add_argument("--procs", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--crop-h", type=int, default=1536)
     ap.add_argument("--crop-w", type=int, default=1024)
+    ap.add_argument("--n-min", type=int, default=12)
+    ap.add_argument("--n-max", type=int, default=48)
+    ap.add_argument("--per-curve", type=float, default=1.5)
+    ap.add_argument("--kaggle", action="store_true", help="read the competition files from the attached dataset")
+    ap.add_argument("--part", default="", help="k/n: cut only wells k, k+n, k+2n, ... of wells.csv")
+    ap.add_argument("--center", action="store_true", help="store the annotated polylines (DeepFlux targets)")
+    ap.add_argument("--crops-out", default="", help="crops folder (default --root/crops)")
+    ap.add_argument("--shard-bytes", type=int, default=2 << 30)
+    ap.add_argument("--max-minutes", type=float, default=0, help="stop cutting after this many minutes")
     a = ap.parse_args()
     os.makedirs(a.root, exist_ok=True)
     for s in a.steps.split(","):
