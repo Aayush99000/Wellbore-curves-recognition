@@ -15,8 +15,7 @@ Outputs in --out: scores.csv, window_table.parquet, curves.pkl ({variant: {well:
 
 `eval_wells.json` may add {"report": {name: [wells]}}: extra sets scored for every variant (e.g. the old 40-well
 holdout inside a bigger one). `--cache` shares the per-well stage between runs with different splits. Without
---ours / --router the routing step is skipped. The official metric runs in --procs chunks (mean of well scores,
-weighted by chunk size; checked once against one call).
+--ours / --router the routing step is skipped.
 """
 import argparse
 import json
@@ -257,13 +256,8 @@ def main():
         del t21
         router = pickle.load(open(a.router, "rb"))
 
-    def official(ids, js):
-        n = max(1, min(a.procs, len(ids) // 4))
-        chunks = [list(c) for c in np.array_split(np.array(ids, dtype=object), n) if len(c)]
-        if n == 1:
-            return score_job((list(ids), js))[0]
-        got = pmap(score_job, [(c, {w: js[w] for w in c}) for c in chunks], a.procs)
-        return float(sum(s * k for s, k in got) / sum(k for _, k in got))
+    def official(ids, js):                               # metric.score runs its own pool over the wells
+        return score_job((list(ids), js))[0]
 
     scores, CURVES = {}, {}
 
@@ -323,10 +317,7 @@ def main():
     WM = SC.window_model()
     PUB = {src: {w: SC.window_proba(R[w][src]["X"], WM) if len(R[w][src]["X"]) else np.zeros(0) for w in wells}
            for src in ("G", "S")}
-    js0 = {w: R[w]["base"] for w in wells}
-    one = score_job((list(TUNE), js0))[0]
-    report("graph + ranked", js0)
-    print(f"  official metric in chunks vs one call on tune: {scores['graph + ranked']['tune']:.6f} vs {one:.6f}", flush=True)
+    report("graph + ranked", {w: R[w]["base"] for w in wells})
     VAR = {}
     for name, args in (("guard + ranked", ("G", "rank")),
                        ("sections + ranked", ("S", "rank")),
