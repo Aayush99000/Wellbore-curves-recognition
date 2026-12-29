@@ -32,12 +32,14 @@ def runs_at_argmax(m):
     return present, lo, hi
 
 
-def mask_to_rows(m, soft=False, sx=0.0, sy=0.0, stride=STRIDE):
-    """(h2, w2) logits -> (rows (n,), x (n,) px) in strip pixel coordinates, one point per present cell row."""
+def mask_to_rows(m, soft=False, sx=0.0, sy=0.0, stride=STRIDE, band=1.0):
+    """(h2, w2) logits -> y, x, xl, xr (n,) in strip pixel coordinates, one entry per present cell row: x = centre
+    (or sigmoid-weighted mean) of the run, [xl, xr] = the run's extent minus the target's `band` px on each side."""
     present, lo, hi = runs_at_argmax(m)
     r = np.nonzero(present)[0]
     if len(r) == 0:
-        return r, np.zeros(0)
+        e = np.zeros(0)
+        return e, e, e, e
     lo, hi = lo[r], hi[r]
     if soft:
         x = np.empty(len(r))
@@ -47,23 +49,49 @@ def mask_to_rows(m, soft=False, sx=0.0, sy=0.0, stride=STRIDE):
             x[k] = (p * c).sum() / p.sum()
     else:
         x = (lo + hi) * stride / 2 + (stride - 1) / 2            # centre of cells lo..hi in pixels
+    xl = lo * stride + (stride - 1) / 2 + band
+    xr = hi * stride + (stride - 1) / 2 - band
+    xl, xr = np.minimum(xl, x), np.maximum(xr, x)
     y = r * stride + (stride - 1) / 2
-    return y + sy, x + sx
+    return y + sy, x + sx, xl + sx, xr + sx
 
 
-def rows_to_curves(y, x, max_gap=2, max_jump=64.0, stride=STRIDE, simplify=0.75):
-    """One query's points -> list of curves (lists of (k, 2) x, y pieces): new curve at x jumps > max_jump px,
-    new piece (null gap) where more than max_gap cell rows are missing."""
+def _points(y, x, xl, xr, wide):
+    """Polyline vertices of consecutive rows; a row whose extent is wider than `wide` px becomes a horizontal stroke
+    (two vertices, entered from the end nearer the previous vertex)."""
+    if wide is None or xl is None:
+        return np.column_stack([x, y])
+    pts, px = [], None
+    for yy, xx, a, b in zip(y, x, xl, xr):
+        if b - a > wide:
+            if px is not None and abs(b - px) < abs(a - px):
+                a, b = b, a
+            pts += [(a, yy), (b, yy)]
+            px = b
+        else:
+            pts.append((xx, yy))
+            px = xx
+    return np.asarray(pts, np.float64)
+
+
+def rows_to_curves(y, x, xl=None, xr=None, wide=4.0, max_gap=2, max_jump=64.0, stride=STRIDE, simplify=0.75):
+    """One query's rows -> list of curves (lists of (k, 2) x, y pieces): a new curve where consecutive rows' extents
+    are more than `max_jump` px apart, a new piece (null gap) where more than `max_gap` cell rows are missing; rows
+    wider than `wide` px are drawn as horizontal strokes (None = centre points only)."""
     if len(y) == 0:
         return []
-    dx = np.abs(np.diff(x))
-    cut_curve = np.flatnonzero(dx > max_jump) + 1
+    if xl is not None:
+        d = np.maximum(0, np.maximum(xl[1:] - xr[:-1], xl[:-1] - xr[1:]))
+    else:
+        d = np.abs(np.diff(x))
+    cuts = np.flatnonzero(d > max_jump) + 1
     curves = []
-    for ys, xs in zip(np.split(y, cut_curve), np.split(x, cut_curve)):
-        gaps = np.flatnonzero(np.diff(ys) > (max_gap + 1) * stride) + 1
+    for seg in np.split(np.arange(len(y)), cuts):
+        gaps = np.flatnonzero(np.diff(y[seg]) > (max_gap + 1) * stride) + 1
         pieces = []
-        for yy, xx in zip(np.split(ys, gaps), np.split(xs, gaps)):
-            p = np.column_stack([xx, yy]).astype(np.float32)
+        for g in np.split(seg, gaps):
+            p = _points(y[g], x[g], None if xl is None else xl[g], None if xr is None else xr[g], wide)
+            p = p.astype(np.float32)
             if simplify and len(p) > 2:
                 p = cv2.approxPolyDP(p.reshape(-1, 1, 2), simplify, False).reshape(-1, 2)
             pieces.append(p)
@@ -76,10 +104,9 @@ def decode_window(masks, probs, y_top, keep_p=0.05, row0=0, row1=None, soft=Fals
     [row0, row1) are kept (the window proper, without context). Returns [(score, pieces in well coords)]."""
     out = []
     for q in np.nonzero(probs >= keep_p)[0]:
-        y, x = mask_to_rows(masks[q], soft=soft, sx=sx, sy=sy)
+        y, x, xl, xr = mask_to_rows(masks[q], soft=soft, sx=sx, sy=sy)
         ok = (y >= row0) & (y < (row1 if row1 is not None else np.inf))
-        y, x = y[ok], x[ok]
-        for pieces in rows_to_curves(y + y_top, x, **kw):
+        for pieces in rows_to_curves(y[ok] + y_top, x[ok], xl[ok], xr[ok], **kw):
             out.append((float(probs[q]), pieces))
     return out
 

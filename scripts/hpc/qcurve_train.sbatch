@@ -16,5 +16,5 @@ export PYTHONPATH=$M/pylib HF_HOME=$M/hf HF_HUB_OFFLINE=1
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 mkdir -p $M/runs/$RUN
 [ -d $M/runs/$RUN/code ] || cp -r $M/qrepo $M/runs/$RUN/code
-/scratch/katoch.aa/rogii24/env/bin/python $M/runs/$RUN/code/scripts/train_qcurve.py --qdir $M/data/qcurve \
+/scratch/katoch.aa/rogii24/env/bin/python $M/runs/$RUN/code/scripts/train_qcurve.py --qdir ${QDIR:-$M/data/qcurve} \
     --out $M/runs/$RUN --resume --max-minutes ${MAXMIN:-110} ${ARGS:-}

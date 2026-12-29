@@ -42,7 +42,7 @@ def test_targets_decode():
     assert (m[0] == m[1]).all(), "coincident curves must give identical, separate targets"
     logits = np.where(m, 6.0, -6.0).astype(np.float32)
     for k, pieces in enumerate(curves):
-        y, x = QD.mask_to_rows(logits[k])
+        y, x, _, _ = QD.mask_to_rows(logits[k])
         gt = np.concatenate([QT.densify(p) for p in pieces])
         ok = (gt[:, 1] >= 0) & (gt[:, 1] < 1024)
         gx = np.interp(y, gt[ok, 1], gt[ok, 0])
@@ -52,6 +52,8 @@ def test_targets_decode():
         assert err.max() <= 2.0, (k, err.max())
         print(f"  curve {k}: rows {len(y)}, |dx| mean {err.mean():.2f} max {err.max():.2f}")
     cv = QD.rows_to_curves(*QD.mask_to_rows(logits[4]))
+    y4, x4, l4, r4 = QD.mask_to_rows(logits[3])
+    assert len(QD.rows_to_curves(y4, x4, l4, r4, wide=4.0)) == 1
     assert len(cv) == 1 and len(cv[0]) == 2, "gap must give one curve of two pieces"
     y = np.arange(0, 200, 2.0)
     x = np.where(y < 100, 50.0, 200.0)
@@ -107,16 +109,16 @@ def test_loss_and_model():
 
 def _oracle_well(args):
     from rogii import data as D, evaluate as E
-    wid, curves_json, zone, H, W, shifts = args
+    wid, curves_json, zone, H, W, variants = args
     curves = D.parse_curves(curves_json)
     rects = D.parse_zone(zone)
     res = {}
-    for sx, sy in shifts:
-        pred = QD.oracle_curves(curves, rects, H, W, sx=sx, sy=sy)
+    for name, kw in variants.items():
+        pred = QD.oracle_curves(curves, rects, H, W, **kw)
         pred = [[np.rint(p) for p in pc] for pc in pred]                   # submissions are integer pixels
         win = E.breakdown_well(curves, pred, zone, wid=wid)
         win = win[win["has_gt"]]
-        res[(sx, sy)] = (float(win["score"].mean()) if len(win) else np.nan, len(pred))
+        res[name] = (float(win["score"].mean()) if len(win) else np.nan, len(pred))
     return wid, res
 
 
@@ -127,24 +129,28 @@ def run_oracle(a):
     wells = ev["tune"] + ev["hold"]
     z = pd.read_csv(os.path.join(a.root, "train_curves_b12.csv"), dtype={"id": str})
     z = z[z["id"].isin(wells)]
-    shifts = [(0.0, 0.0), (-0.5, 0.0), (0.5, 0.0), (0.0, -0.5), (0.0, 0.5), (-0.5, 0.5), (-0.5, -0.5)]
+    variants = {"centre": {}, "centre_nojump": {"max_jump": 1e9}, "stroke4": {"wide": 4.0},
+                "stroke2": {"wide": 2.0}, "stroke4_nojump": {"wide": 4.0, "max_jump": 1e9},
+                "stroke4_sx-0.5": {"wide": 4.0, "sx": -0.5}, "stroke4_sy+0.5": {"wide": 4.0, "sy": 0.5}}
     jobs = []
     for wid, c, zone in zip(z["id"], z["curves"], z["zone"]):
         p = os.path.join(a.root, f"train_images_b12/{wid}.tif")
         W, H = D.image_size(p)
-        jobs.append((wid, c, zone, H, W, shifts))
+        jobs.append((wid, c, zone, H, W, variants))
     t0 = time.time()
     rows = []
     with mp.get_context("fork").Pool(a.procs) as pool:
         for k, (wid, res) in enumerate(pool.imap_unordered(_oracle_well, jobs)):
-            rows.append({"id": wid, **{f"{s[0]:+.1f},{s[1]:+.1f}": v[0] for s, v in res.items()},
-                         "n_pred": res[(0.0, 0.0)][1]})
+            rows.append({"id": wid, **{k: v[0] for k, v in res.items()},
+                         **{f"n_{k}": v[1] for k, v in res.items()}})
             if (k + 1) % 20 == 0:
                 print(f"  {k + 1}/{len(jobs)} wells {time.time() - t0:.0f} s", flush=True)
     df = pd.DataFrame(rows)
     print(df.drop(columns=["id"]).mean().round(4).to_string())
-    print("  worst wells at shift 0:", df.nsmallest(5, "+0.0,+0.0")[["id", "+0.0,+0.0", "n_pred"]].to_dict("records"))
-    print(f"  over 300 curves: {(df['n_pred'] > 300).sum()} wells")
+    print("  worst wells (stroke4):", df.nsmallest(6, "stroke4")[["id", "centre", "stroke4", "n_stroke4"]]
+          .round(3).to_dict("records"))
+    print(f"  over 300 curves (stroke4): {(df['n_stroke4'] > 300).sum()} wells")
+    df.to_csv(os.path.join(a.root, "qcurve_oracle.csv"), index=False)
 
 
 def main():

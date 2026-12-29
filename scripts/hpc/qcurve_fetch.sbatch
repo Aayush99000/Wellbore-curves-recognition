@@ -1,9 +1,9 @@
 #!/bin/bash
 #SBATCH --job-name=q-fetch
 #SBATCH --partition=short
-#SBATCH --time=06:00:00
-#SBATCH --cpus-per-task=16
-#SBATCH --mem=32G
+#SBATCH --time=02:00:00
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=16G
 #SBATCH --output=/scratch/katoch.aa/rogii_m/logs/qfetch-%j.log
 # Every train scan (b01-b12) through the remote zip (one Kaggle API call; files already on disk are skipped).
 # The query model needs only the scans + curves CSVs (targets come from the polylines, not the masks).
