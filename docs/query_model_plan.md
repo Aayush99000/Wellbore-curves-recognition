@@ -1,6 +1,6 @@
 # Plan: a query-based curve model ("qcurve")
 
-Status: proposed, 2026-12-28. Nothing has been built or run yet.
+Status: steps 0–1 in progress (2026-12-28). See "Progress" at the end.
 
 ## Why
 
@@ -126,3 +126,30 @@ was already ahead of everything we built.
 - **Test inference cost:** 1st place needed 35–50 min per model on an H100 for 1,000 test wells. That is fine on the
   HPC, but it rules out Kaggle CPU.
 - **Late submissions may be closed:** then every result is measured on the batch-12 holdout only.
+
+## Progress
+
+**2026-12-28**
+- **Code:** written in `src/rogii/qcurve/` (targets, model, loss, decode), with `scripts/prep_qcurve.py`,
+  `scripts/train_qcurve.py`, `scripts/test_qcurve.py` and Slurm or `srun` wrappers in `scripts/hpc/qcurve_*`.
+- **Synthetic tests pass** (CPU on the HPC):
+  - targets and decoding agree within 1 px;
+  - Hungarian matching is correct;
+  - loss is 2.2 for perfect masks vs 125 for random ones;
+  - a tiny model runs forward and backward.
+- **Oracle round trip** on the 108 batch-12 tune / holdout wells (ground truth → targets → perfect logits → decoder →
+  our metric):
+
+  | Decoder | Score |
+  |---|---|
+  | Centre point per row, 64 px jump cut | 0.9792 |
+  | Horizontal strokes on rows wider than 4 px, jump cut | 0.9957 |
+  | Strokes, no jump cut | **0.9998** |
+
+  Strokes are now the default. The jump cut costs 0.004 on clean masks, so whether to keep it on predictions is a
+  tuning choice. Shifts of ±0.5 px make no difference.
+- **Data:** all 5,913 train scans are on `/scratch` (70.25 GB, 0 failures).
+- **Waiting on the cluster:**
+  - Strip cutting is queued as 1 h `srun` links (`qcurve_prep_chain.sh`). The cluster is busy, with an estimated
+    start of 2026-12-29 morning.
+  - The GPU overfit check (`qcurve_overfit.sh`, 2 strips, 300 steps, A100) is also queued.
