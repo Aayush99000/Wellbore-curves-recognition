@@ -10,5 +10,5 @@ set -euo pipefail
 M=/scratch/katoch.aa/rogii_m
 export LD_LIBRARY_PATH=/shared/EL9/explorer/python/3.13.5/lib:${LD_LIBRARY_PATH:-}
 /scratch/katoch.aa/rogii24/env/bin/python $M/qrepo/scripts/prep_qcurve.py --root $M/data \
-    --steps ${STEPS:-wells,polys,strips} --procs 14 --max-minutes ${MAXMIN:-225}
+    --steps ${STEPS:-wells,polys,strips} --procs ${PROCS:-7} --max-minutes ${MAXMIN:-225}
 du -sh $M/data/qcurve/strips
