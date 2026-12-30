@@ -70,6 +70,18 @@ def test_stitch():
     print("  stitch ok")
 
 
+def test_sampler():
+    """BudgetSampler must yield even when the whole set is smaller than one batch (the --overfit case)."""
+    import itertools
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from train_qcurve import BudgetSampler
+    for n, w in [(2, 909), (1, 909), (500, 3000)]:
+        bs = list(itertools.islice(iter(BudgetSampler([w] * n, 1024, 4 * 1024 * 1728, 12)), 5))
+        cap = min(12, int(4 * 1728 // (((w + 31) // 32) * 32)) or 1)
+        assert len(bs) == 5 and all(1 <= len(b) <= max(cap, 1) for b in bs), (n, w, [len(b) for b in bs])
+    print("  sampler ok")
+
+
 def test_loss_and_model():
     import torch
     from rogii.qcurve import loss as QL, model as QM
@@ -163,6 +175,7 @@ def main():
     if a.synthetic:
         test_targets_decode()
         test_stitch()
+        test_sampler()
         test_loss_and_model()
     if a.oracle:
         run_oracle(a)

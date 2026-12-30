@@ -129,9 +129,9 @@ class BudgetSampler(Sampler):
 
     def __iter__(self):
         rng = np.random.default_rng(self.seed)
+        batch, mw = [], 0                     # carried across passes: a pass may hold fewer strips than one batch
         while True:
             order = rng.permutation(len(self.wp))
-            batch, mw = [], 0
             for i in order:
                 nw = max(mw, self.wp[i])
                 if batch and ((len(batch) + 1) * self.crop_h * nw > self.budget or len(batch) >= self.max_bs):
